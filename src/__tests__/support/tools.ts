@@ -11,7 +11,10 @@ function available(command: string, args: string[]) {
   return !result.error && result.status === 0;
 }
 
-export const HAS_MAGICK = available("magick", ["-version"]);
+const MAGICK_COMMAND = available("magick", ["-version"])
+  ? "magick"
+  : "convert";
+export const HAS_MAGICK = available(MAGICK_COMMAND, ["-version"]);
 export const HAS_FFMPEG = available("ffmpeg", ["-version"]);
 
 /** `test` when the tool exists, otherwise `test.skip` (reported as skipped). */
@@ -56,14 +59,14 @@ function run(command: string, args: string[], input?: Uint8Array) {
 /** Decode any image ImageMagick understands (HEIC, JPEG) to RGB. */
 export function magickDecode(bytes: Uint8Array, { autoOrient = false } = {}): Rgb {
   const args = ["-", ...(autoOrient ? ["-auto-orient"] : []), "-depth", "8", "ppm:-"];
-  return parsePpm(run("magick", args, bytes));
+  return parsePpm(run(MAGICK_COMMAND, args, bytes));
 }
 
 /** Re-encode RGB pixels as a JPEG with ImageMagick (stands in for the browser's canvas encoder). */
 export function magickEncodeJpeg(rgb: Rgb, quality = 92): Uint8Array {
   const header = Buffer.from(`P6\n${rgb.width} ${rgb.height}\n255\n`, "latin1");
   return new Uint8Array(
-    run("magick", ["ppm:-", "-quality", String(quality), "jpg:-"], Buffer.concat([header, Buffer.from(rgb.data)])),
+    run(MAGICK_COMMAND, ["ppm:-", "-quality", String(quality), "jpg:-"], Buffer.concat([header, Buffer.from(rgb.data)])),
   );
 }
 
