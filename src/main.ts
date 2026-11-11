@@ -3,7 +3,58 @@ import "leaflet/dist/leaflet.css";
 import markerIconUrl from "leaflet/dist/images/marker-icon.png?inline";
 import markerIcon2xUrl from "leaflet/dist/images/marker-icon-2x.png?inline";
 import markerShadowUrl from "leaflet/dist/images/marker-shadow.png?inline";
-import ImageWorker from "./imageWorker?worker&inline";
+import { getHeicCodec } from "./codecs/heicClient";
+import { createDownloadToasts } from "./downloadToast";
+import { installDropOverlay } from "./dropOverlay";
+import {
+  exportHeicMetadataOnly,
+  exportReencoded,
+  planExport,
+  type ExportPlan,
+  type ExportSource,
+} from "./export";
+import { detectImageFormat } from "./formats/detect";
+import {
+  getHeicExifTiff,
+  parseHeic,
+  type HeicColour,
+  type HeicDocument,
+} from "./formats/heic";
+import {
+  createMetadataCarrier,
+  describeUnsupportedJpegData,
+  getExifTiff,
+  hasJpegIccProfile,
+  makeIccSegments,
+  MAX_CARRIER_TIFF,
+} from "./formats/metadata";
+import { TAGS } from "./formats/tags";
+import { createLabelSpec } from "./render/label";
+import { renderJpeg } from "./render/client";
+import type { PixelBuffer } from "./render/pipeline";
+import {
+  dimensionsChanged,
+  getContainedDimensions,
+  getDisplayDimensions,
+} from "./render/resize";
+import {
+  IMAGE_FORMAT_IDS,
+  IMAGE_FORMATS,
+  ImageFormatError,
+  type ImageDimensions,
+  type ImageFormatId,
+  type JpegStructure,
+} from "./formats/types";
+import {
+  createJpegBlobWithoutXmp,
+  createJpegRenderSource,
+  getJpegMetadataSegments,
+  getXmpSegmentRanges,
+  insertJpegMetadataSegments,
+  normalizeRenderedExifSegment,
+  parseJpegDimensions,
+  scanJpegStructure,
+} from "./formats/jpeg";
 import {
   AUTHENTIC_SOFTWARE,
   fitSoftwareToField,
@@ -19,6 +70,15 @@ import {
   MOVE_UP_ICON_SVG,
   PASTE_ICON_SVG,
 } from "./icons";
+
+export {
+  createJpegBlobWithoutXmp,
+  getContainedDimensions,
+  getDisplayDimensions,
+  getXmpSegmentRanges,
+  normalizeRenderedExifSegment,
+  scanJpegStructure,
+};
 
 type IDF = {
   type: number;
@@ -75,20 +135,6 @@ export type EXIFField = {
   _fromFileSystem?: boolean;
 };
 
-type ImageDimensions = {
-  width: number;
-  height: number;
-};
-
-type JpegStructure = {
-  metadataRanges: Array<{
-    start: number;
-    end: number;
-    isXmp: boolean;
-  }>;
-  xmpRanges: Array<{ start: number; end: number }>;
-};
-
 type DateTimePickerState = {
   root: HTMLDivElement;
   hiddenInput: HTMLInputElement;
@@ -117,13 +163,33 @@ type DateTimePickerState = {
   subSeconds?: string;
 };
 
+export type HeicState = {
+  /** The file exactly as imported. Never modified; edits are written into a copy on export. */
+  bytes: Uint8Array;
+  doc: HeicDocument;
+  /** Exif TIFF block right after import, to tell whether anything was edited. */
+  pristineTiff: Uint8Array | null;
+  /** A browser-decodable JPEG of the decoded pixels (with the profile attached) for previews. */
+  previewSource: Blob;
+};
+
 export type LoadedFile = {
   id: string;
   filename: string;
   originalFilename: string;
+  /** Format of the imported file. */
+  format: ImageFormatId;
+  /** Format the photo will be saved in; defaults to `format`. */
+  outputFormat: ImageFormatId;
+  /**
+   * JPEG: the file itself. HEIC: a JPEG-shaped carrier holding only the Exif block and
+   * XMP packet, so the Exif editing code can work on both formats unchanged.
+   */
   workingBuffer: ArrayBuffer;
   dimensions: ImageDimensions;
+  /** EXIF orientation still to be applied to the stored pixels. Always 1 for HEIC (the decoder applies irot/imir). */
   orientation?: number;
+  heic?: HeicState;
   parsedFields: EXIFField[];
   xmpMetadata?: XMPMetadata | null;
   xmpRemoved?: boolean;
@@ -147,6 +213,7 @@ export type LoadedFile = {
     timestampEnabledInput: HTMLInputElement;
     timestampAddressInputs: HTMLInputElement[];
     applyTimestampLabelButton: HTMLButtonElement;
+    applyTimestampLabelToAllButton: HTMLButtonElement;
     timestampCopyButton: HTMLButtonElement;
     timestampPasteButton: HTMLButtonElement;
     timestampPasteError: HTMLDivElement;
@@ -154,6 +221,9 @@ export type LoadedFile = {
     dimensionWidthInput: HTMLInputElement;
     dimensionHeightInput: HTMLInputElement;
     dimensionLockInput: HTMLInputElement;
+    formatPanel: HTMLDetailsElement;
+    formatSelect: HTMLSelectElement;
+    formatNotes: HTMLUListElement;
     devicePanel: HTMLDetailsElement;
     deviceSelect: HTMLSelectElement;
     devicePropertyInputs: HTMLInputElement[];
@@ -171,6 +241,7 @@ export type LoadedFile = {
     gpsHint: HTMLDivElement;
     xmpPanel: HTMLDivElement;
     syncButton: HTMLButtonElement;
+    downloadButton: HTMLButtonElement;
     clearXmpButton: HTMLButtonElement;
     filenameInput: HTMLInputElement;
     filenameLabel: HTMLSpanElement;
@@ -213,53 +284,6 @@ type TimestampLabelState = {
   id: string;
   lines: TimestampLabelLines;
   linkedPhotoIds: Set<string>;
-};
-
-// EXIF tag numbers we care about
-const TAGS = {
-  Make: 0x010f,
-  Model: 0x0110,
-  DateTime: 0x0132, // Image IFD
-  ModifyDate: 0x0132, // alias for Image DateTime in many EXIF tools
-  Software: 0x0131, // Software / Program Name tag
-  HostComputer: 0x013c,
-  ExifIFDPointer: 0x8769, // pointer from 0th to Exif
-  GPSInfoIFDPointer: 0x8825, // pointer from 0th to GPS
-  GPSLatitudeRef: 0x0001,
-  GPSLatitude: 0x0002,
-  GPSLongitudeRef: 0x0003,
-  GPSLongitude: 0x0004,
-  GPSAltitudeRef: 0x0005,
-  GPSAltitude: 0x0006,
-  ExifImageWidth: 0xa002,
-  ExifImageHeight: 0xa003,
-  Orientation: 0x0112,
-  FocalLengthIn35mmFilm: 0xa405,
-  LensSpecification: 0xa432,
-  LensMake: 0xa433,
-  LensModel: 0xa434,
-  DateTimeOriginal: 0x9003, // Exif
-  CreateDate: 0x9004, // alias for DateTimeDigitized
-  DateTimeDigitized: 0x9004, // Exif
-  OffsetTime: 0x9010,
-  OffsetTimeOriginal: 0x9011,
-  OffsetTimeDigitized: 0x9012,
-  SubSecTime: 0x9290,
-  SubSecTimeOriginal: 0x9291,
-  SubSecTimeDigitized: 0x9292,
-  GPSDateStamp: 0x001d, // GPSDateStamp
-  GPSTimeStamp: 0x0007, // GPSTimeStamp
-
-  END_OF_IMAGE: 0xffd9,
-  VALID_MARKER_PREFIX: 0xff00,
-  APP0: 0xffe0,
-  APP1_MARKER: 0xffe1,
-  APP2_MARKER: 0xffe2,
-  START_OF_SCAN: 0xffda,
-  EXIF_HEADER: 0x45786966,
-  LITTLE_ENDIAN: 0x4949,
-  BIG_ENDIAN: 0x4d4d,
-  JPEG_START: 0xffd8, // JPEG start
 };
 
 const PHOTO_EDITOR_PATTERNS = [
@@ -337,6 +361,10 @@ export const DEVICE_PRESETS: DevicePreset[] = [
 let activeDateTimePicker: DateTimePickerState | null = null;
 let loadedFiles: LoadedFile[] = [];
 let pendingImportCount = 0;
+const downloadToasts = createDownloadToasts();
+/** Photos whose Download button was pressed and has not finished: pressing it again does nothing. */
+const photosBeingSaved = new Set<string>();
+let batchBeingSaved = false;
 const timestampLabelStates = new Map<string, TimestampLabelState>();
 const timestampLabelIdByPhotoId = new Map<string, string>();
 let timestampLabelStateSequence = 0;
@@ -415,6 +443,9 @@ uploader.addEventListener("mouseenter", () => {
 uploader.addEventListener("mouseleave", () => {
   uploader.classList.remove("dragover");
 });
+
+// Files dropped anywhere on the page are imported like files dropped on the uploader.
+installDropOverlay({ onDrop: (files) => void handleFileList(files) });
 
 fileInput.addEventListener("change", () => handleFileList(fileInput.files));
 downloadAllButton.addEventListener("click", () => {
@@ -672,7 +703,13 @@ function ensureGpsMap(file: LoadedFile, lat: number, lon: number) {
   }
 
   if (!file.gpsMap) {
-    file.gpsMap = L.map(elements.gpsMapEl).setView([lat, lon], 13);
+    // The address search and the fullscreen button own the top edge of the map,
+    // so the zoom buttons go bottom-left instead of Leaflet's default top-left.
+    file.gpsMap = L.map(elements.gpsMapEl, { zoomControl: false }).setView(
+      [lat, lon],
+      13,
+    );
+    L.control.zoom({ position: "bottomleft" }).addTo(file.gpsMap);
     file.gpsTileLayer = L.tileLayer(
       "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
       {
@@ -874,208 +911,41 @@ export function sanitizeFilename(name: string, fallbackName: string) {
   return `${trimmed}${fallbackExtension}`;
 }
 
+const KNOWN_IMAGE_EXTENSIONS: readonly string[] = IMAGE_FORMAT_IDS.flatMap(
+  (id) => IMAGE_FORMATS[id].importExtensions,
+);
+
+/**
+ * Gives `name` the extension of the format the photo will be saved in. Only the
+ * extension of another image format we handle (".jpg" -> ".heic") is replaced;
+ * a name with any other extension is the user's own choice and is left alone.
+ */
+export function withFormatExtension(name: string, format: ImageFormatId) {
+  const info = IMAGE_FORMATS[format];
+  const match = name.match(/(\.[^.]+)$/);
+  if (!match) {
+    return `${name}${info.extension}`;
+  }
+  const extension = match[1].toLowerCase();
+  if (info.importExtensions.includes(extension)) {
+    return name;
+  }
+  return KNOWN_IMAGE_EXTENSIONS.includes(extension)
+    ? `${name.slice(0, -match[1].length)}${info.extension}`
+    : name;
+}
+
 function getDownloadFilename(file: LoadedFile) {
-  return sanitizeFilename(file.filename, file.originalFilename);
-}
-
-export function getXmpSegmentRanges(arrayBuffer: ArrayBuffer) {
-  const bytes = new Uint8Array(arrayBuffer);
-  const xmpHeader = "http://ns.adobe.com/xap/1.0/\0";
-  const decoder = new TextDecoder();
-  const ranges: Array<{ start: number; end: number }> = [];
-
-  let offset = 2;
-  while (offset + 4 <= bytes.length) {
-    const markerOffset = offset;
-    const marker = (bytes[offset] << 8) | bytes[offset + 1];
-    offset += 2;
-
-    if (marker === TAGS.END_OF_IMAGE) {
-      break;
-    }
-
-    if ((marker & TAGS.VALID_MARKER_PREFIX) !== TAGS.VALID_MARKER_PREFIX) {
-      break;
-    }
-
-    if (offset + 2 > bytes.length) {
-      break;
-    }
-
-    const segmentLength = (bytes[offset] << 8) | bytes[offset + 1];
-    const payloadStart = offset + 2;
-    const segmentEnd = markerOffset + 2 + segmentLength;
-
-    if (segmentEnd > bytes.length) {
-      break;
-    }
-
-    if (
-      marker === TAGS.APP1_MARKER &&
-      payloadStart + xmpHeader.length <= bytes.length &&
-      decoder.decode(
-        bytes.subarray(payloadStart, payloadStart + xmpHeader.length),
-      ) === xmpHeader
-    ) {
-      ranges.push({ start: markerOffset, end: segmentEnd });
-    }
-
-    offset = segmentEnd;
-  }
-
-  return ranges;
-}
-
-export function createJpegBlobWithoutXmp(
-  arrayBuffer: ArrayBuffer,
-  cachedRanges?: Array<{ start: number; end: number }>,
-) {
-  const ranges = cachedRanges ?? getXmpSegmentRanges(arrayBuffer);
-  if (!ranges.length) {
-    return new Blob([arrayBuffer], { type: "image/jpeg" });
-  }
-
-  const bytes = new Uint8Array(arrayBuffer);
-  const parts: BlobPart[] = [];
-  let cursor = 0;
-  for (const range of ranges) {
-    if (cursor < range.start) {
-      parts.push(bytes.subarray(cursor, range.start));
-    }
-    cursor = range.end;
-  }
-  if (cursor < bytes.length) {
-    parts.push(bytes.subarray(cursor));
-  }
-  return new Blob(parts, { type: "image/jpeg" });
-}
-
-function getJpegSegmentEnd(bytes: Uint8Array, offset: number) {
-  if (offset + 4 > bytes.length) {
-    return null;
-  }
-
-  const marker = (bytes[offset] << 8) | bytes[offset + 1];
-  if ((marker & TAGS.VALID_MARKER_PREFIX) !== TAGS.VALID_MARKER_PREFIX) {
-    return null;
-  }
-
-  if (
-    marker === TAGS.END_OF_IMAGE ||
-    marker === TAGS.START_OF_SCAN ||
-    (marker >= 0xffd0 && marker <= 0xffd7)
-  ) {
-    return offset + 2;
-  }
-
-  const segmentLength = (bytes[offset + 2] << 8) | bytes[offset + 3];
-  const end = offset + 2 + segmentLength;
-  return end <= bytes.length ? end : null;
-}
-
-export function scanJpegStructure(arrayBuffer: ArrayBuffer): JpegStructure {
-  const bytes = new Uint8Array(arrayBuffer);
-  const metadataRanges: JpegStructure["metadataRanges"] = [];
-  const xmpRanges: JpegStructure["xmpRanges"] = [];
-  let offset = 2;
-
-  while (offset + 4 <= bytes.length) {
-    const marker = (bytes[offset] << 8) | bytes[offset + 1];
-    if (marker === TAGS.START_OF_SCAN || marker === TAGS.END_OF_IMAGE) {
-      break;
-    }
-    const segmentEnd = getJpegSegmentEnd(bytes, offset);
-    if (segmentEnd === null) {
-      break;
-    }
-    if (marker === TAGS.APP1_MARKER || marker === TAGS.APP2_MARKER) {
-      const segment = bytes.subarray(offset, segmentEnd);
-      const isXmp = isXmpMetadataSegment(segment);
-      metadataRanges.push({ start: offset, end: segmentEnd, isXmp });
-      if (isXmp) {
-        xmpRanges.push({ start: offset, end: segmentEnd });
-      }
-    }
-    offset = segmentEnd;
-  }
-
-  return { metadataRanges, xmpRanges };
+  return withFormatExtension(sanitizeFilename(file.filename, file.originalFilename), file.outputFormat);
 }
 
 function getFileMetadataSegments(file: LoadedFile) {
   if (!file.jpegStructure) {
     file.jpegStructure = scanJpegStructure(file.workingBuffer);
   }
-  const bytes = new Uint8Array(file.workingBuffer);
-  return file.jpegStructure.metadataRanges
-    .filter((range) => !file.xmpRemoved || !range.isXmp)
-    .map((range) => bytes.subarray(range.start, range.end));
-}
-
-function isXmpMetadataSegment(segment: Uint8Array) {
-  if (segment.length < 8) {
-    return false;
-  }
-  const xmpHeader = "http://ns.adobe.com/xap/1.0/\0";
-  const payloadStart = 4;
-  return (
-    ((segment[0] << 8) | segment[1]) === TAGS.APP1_MARKER &&
-    new TextDecoder().decode(
-      segment.subarray(payloadStart, payloadStart + xmpHeader.length),
-    ) === xmpHeader
-  );
-}
-
-function getJpegMetadataInsertionOffset(arrayBuffer: ArrayBuffer) {
-  const bytes = new Uint8Array(arrayBuffer);
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
-    return 2;
-  }
-
-  let offset = 2;
-  while (offset + 4 <= bytes.length) {
-    const marker = (bytes[offset] << 8) | bytes[offset + 1];
-    if (marker !== TAGS.APP0) {
-      break;
-    }
-
-    const segmentEnd = getJpegSegmentEnd(bytes, offset);
-    if (segmentEnd === null) {
-      break;
-    }
-    offset = segmentEnd;
-  }
-
-  return offset;
-}
-
-function insertJpegMetadataSegments(
-  jpegBuffer: ArrayBuffer,
-  segments: Uint8Array[],
-) {
-  if (!segments.length) {
-    return jpegBuffer;
-  }
-
-  const bytes = new Uint8Array(jpegBuffer);
-  const insertionOffset = getJpegMetadataInsertionOffset(jpegBuffer);
-  const metadataLength = segments.reduce(
-    (total, segment) => total + segment.length,
-    0,
-  );
-  const result = new Uint8Array(bytes.length + metadataLength);
-  let writeOffset = 0;
-
-  result.set(bytes.slice(0, insertionOffset), writeOffset);
-  writeOffset += insertionOffset;
-
-  for (const segment of segments) {
-    result.set(segment, writeOffset);
-    writeOffset += segment.length;
-  }
-
-  result.set(bytes.slice(insertionOffset), writeOffset);
-  return result.buffer;
+  return getJpegMetadataSegments(file.workingBuffer, file.jpegStructure, {
+    removeXmp: file.xmpRemoved,
+  });
 }
 
 function getRequestedDimensions(file: LoadedFile): ImageDimensions {
@@ -1094,42 +964,6 @@ function getRequestedDimensions(file: LoadedFile): ImageDimensions {
   return {
     width: Math.min(width, 65535),
     height: Math.min(height, 65535),
-  };
-}
-
-function dimensionsChanged(a: ImageDimensions, b: ImageDimensions) {
-  return a.width !== b.width || a.height !== b.height;
-}
-
-function orientationSwapsDimensions(orientation: number) {
-  return orientation >= 5 && orientation <= 8;
-}
-
-export function getDisplayDimensions(
-  dimensions: ImageDimensions,
-  orientation: number,
-) {
-  return orientationSwapsDimensions(orientation)
-    ? { width: dimensions.height, height: dimensions.width }
-    : dimensions;
-}
-
-export function getContainedDimensions(
-  dimensions: ImageDimensions,
-  maxWidth: number,
-  maxHeight: number,
-) {
-  if (dimensions.width < 1 || dimensions.height < 1) {
-    return { width: maxWidth, height: Math.round(maxWidth * 0.75) };
-  }
-  const scale = Math.min(
-    1,
-    maxWidth / dimensions.width,
-    maxHeight / dimensions.height,
-  );
-  return {
-    width: Math.max(1, Math.round(dimensions.width * scale)),
-    height: Math.max(1, Math.round(dimensions.height * scale)),
   };
 }
 
@@ -1314,12 +1148,15 @@ function refreshTimestampLabelApplyButtons() {
       : null;
 
   loadedFiles.forEach((file) => {
-    const button = file.elements?.applyTimestampLabelButton;
-    if (!button) {
+    const elements = file.elements;
+    if (!elements) {
       return;
     }
 
-    button.hidden = !state || timestampLabelIdByPhotoId.has(file.id);
+    // Both buttons offer the one shared label to a photo that does not have it yet.
+    const hidden = !state || timestampLabelIdByPhotoId.has(file.id);
+    elements.applyTimestampLabelButton.hidden = hidden;
+    elements.applyTimestampLabelToAllButton.hidden = hidden;
   });
 }
 
@@ -1338,467 +1175,207 @@ function linkPhotoToTimestampLabel(
   refreshTimestampLabelApplyButtons();
 }
 
-type ImageRenderOptions = {
-  width?: number;
-  height?: number;
-  maxEdge?: number;
-  quality?: number;
-  orientation?: number;
-  overlay?: {
-    date: Date;
-    addressLines: string[];
-  };
-};
+/**
+ * "Copy timestamp label to all": offers the one shared label to every loaded
+ * photo that does not have it yet, exactly as if each of those photos' "Copy
+ * timestamp label" buttons had been pressed. Like that button, it only applies
+ * while there is a single label to copy.
+ */
+function applyTimestampLabelToAllPhotos() {
+  if (timestampLabelStates.size !== 1) {
+    return;
+  }
+  const state = timestampLabelStates.values().next().value;
+  if (!state) {
+    return;
+  }
+
+  const destinations = loadedFiles.filter(
+    (file) => file.elements && !timestampLabelIdByPhotoId.has(file.id),
+  );
+  destinations.forEach((file) => linkPhotoToTimestampLabel(state, file));
+  if (destinations.length > 0) {
+    status.textContent = `Copied the timestamp label to ${destinations.length} photo${destinations.length === 1 ? "" : "s"}.`;
+  }
+}
 
 const PREVIEW_MAX_EDGE = 1200;
 const THUMBNAIL_MAX_EDGE = 288;
-let imageRenderSequence = 0;
-
-function getTimestampLine(date: Date) {
-  const dateStr = date.toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
-  const timeStr = date.toLocaleTimeString("en-US", {
-    hour: "numeric",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-  return `${dateStr} at ${timeStr}`;
-}
-
-async function renderJpegFallback(source: Blob, options: ImageRenderOptions) {
-  const sourceBuffer = await source.arrayBuffer();
-  const orientation = options.orientation ?? 1;
-  const encodedDimensions = parseJpegDimensions(sourceBuffer);
-  const displayDimensions = encodedDimensions
-    ? getDisplayDimensions(encodedDimensions, orientation)
-    : null;
-  let width = options.width ?? displayDimensions?.width;
-  let height = options.height ?? displayDimensions?.height;
-
-  if (
-    width &&
-    height &&
-    options.maxEdge &&
-    Math.max(width, height) > options.maxEdge
-  ) {
-    const scale = options.maxEdge / Math.max(width, height);
-    width = Math.max(1, Math.round(width * scale));
-    height = Math.max(1, Math.round(height * scale));
-  }
-
-  if (!width || !height) {
-    return source;
-  }
-
-  let image: CanvasImageSource;
-  let orientationToApply = orientation;
-  if ("createImageBitmap" in window) {
-    image = await window.createImageBitmap(source, {
-      imageOrientation: "none",
-      resizeWidth: orientationSwapsDimensions(orientation) ? height : width,
-      resizeHeight: orientationSwapsDimensions(orientation) ? width : height,
-      resizeQuality: "high",
-    });
-  } else {
-    const url = URL.createObjectURL(source);
-    try {
-      const fallbackImage = new Image();
-      fallbackImage.decoding = "async";
-      fallbackImage.src = url;
-      await fallbackImage.decode();
-      image = fallbackImage;
-      orientationToApply = 1;
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-  }
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-  if (!context) {
-    throw new Error("Canvas rendering is unavailable");
-  }
-  context.imageSmoothingEnabled = true;
-  context.imageSmoothingQuality = "high";
-  drawOrientedCanvasImage(context, image, width, height, orientationToApply);
-
-  if (options.overlay) {
-    drawTimestampOverlay(
-      context,
-      width,
-      height,
-      options.overlay.date,
-      options.overlay.addressLines,
-    );
-  }
-  if ("close" in image && typeof image.close === "function") {
-    image.close();
-  }
-  return canvasToJpegBlob(canvas, options.quality ?? 0.92);
-}
-
-function drawOrientedCanvasImage(
-  context: CanvasRenderingContext2D,
-  image: CanvasImageSource,
-  width: number,
-  height: number,
-  orientation: number,
-) {
-  context.save();
-  switch (orientation) {
-    case 2:
-      context.transform(-1, 0, 0, 1, width, 0);
-      break;
-    case 3:
-      context.transform(-1, 0, 0, -1, width, height);
-      break;
-    case 4:
-      context.transform(1, 0, 0, -1, 0, height);
-      break;
-    case 5:
-      context.transform(0, 1, 1, 0, 0, 0);
-      break;
-    case 6:
-      context.transform(0, 1, -1, 0, width, 0);
-      break;
-    case 7:
-      context.transform(0, -1, -1, 0, width, height);
-      break;
-    case 8:
-      context.transform(0, -1, 1, 0, 0, height);
-      break;
-  }
-  context.drawImage(
-    image,
-    0,
-    0,
-    orientationSwapsDimensions(orientation) ? height : width,
-    orientationSwapsDimensions(orientation) ? width : height,
-  );
-  context.restore();
-}
-
-function drawTimestampOverlay(
-  context: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-  date: Date,
-  addressLines: string[],
-) {
-  const lines = [
-    getTimestampLine(date),
-    ...addressLines.filter(Boolean).slice(0, 4),
-  ];
-  const shortEdge = Math.min(width, height);
-  const fontSize = shortEdge * 0.0562;
-  const lineHeight = shortEdge * 0.0618;
-  const marginX = shortEdge * 0.0565;
-  const marginBottom = shortEdge * 0.0565;
-  const shadowOffset = Math.max(1, shortEdge * 0.0007);
-  context.font = `${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro", Roboto, Arial, sans-serif`;
-  context.fillStyle = "#fff";
-  context.textAlign = "left";
-  context.textBaseline = "bottom";
-  context.shadowColor = "#000";
-  context.shadowOffsetX = shadowOffset;
-  context.shadowOffsetY = shadowOffset;
-  context.shadowBlur = Math.max(1, shadowOffset * 0.5);
-
-  let currentY = height - marginBottom;
-  for (let index = lines.length - 1; index >= 0; index--) {
-    context.fillText(lines[index], marginX, currentY);
-    currentY -= lineHeight;
-  }
-}
-
-async function renderJpegInWorker(
-  source: Blob,
-  options: ImageRenderOptions,
-  previewFile?: LoadedFile,
-) {
-  if (typeof Worker === "undefined") {
-    return renderJpegFallback(source, options);
-  }
-
-  if (previewFile?.previewJob) {
-    previewFile.previewJob.worker.terminate();
-    previewFile.previewJob.reject(
-      new DOMException("Superseded preview render", "AbortError"),
-    );
-    previewFile.previewJob = undefined;
-  }
-
-  let worker: Worker;
-  try {
-    worker = new ImageWorker();
-  } catch {
-    return renderJpegFallback(source, options);
-  }
-
-  const id = ++imageRenderSequence;
-  try {
-    return await new Promise<Blob>((resolve, reject) => {
-      if (previewFile) {
-        previewFile.previewJob = { worker, reject };
-      }
-
-      worker.addEventListener("message", (event: MessageEvent) => {
-        if (event.data?.id !== id) {
-          return;
-        }
-        if (event.data.error) {
-          reject(new Error(event.data.error));
-          return;
-        }
-        resolve(event.data.blob as Blob);
-      });
-      worker.addEventListener("error", (event) => {
-        reject(new Error(event.message || "Image worker failed"));
-      });
-      worker.postMessage({
-        id,
-        source,
-        width: options.width,
-        height: options.height,
-        maxEdge: options.maxEdge,
-        quality: options.quality ?? 0.92,
-        orientation: options.orientation ?? 1,
-        overlay: options.overlay
-          ? {
-              timestampLine: getTimestampLine(options.overlay.date),
-              addressLines: options.overlay.addressLines.filter(Boolean),
-            }
-          : undefined,
-      });
-    });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") {
-      throw error;
-    }
-    return renderJpegFallback(source, options);
-  } finally {
-    worker.terminate();
-    if (previewFile?.previewJob?.worker === worker) {
-      previewFile.previewJob = undefined;
-    }
-  }
-}
-
-function canvasToJpegBlob(canvas: HTMLCanvasElement, quality = 0.92) {
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (blob) {
-          resolve(blob);
-        } else {
-          reject(new Error("Unable to encode resized JPEG"));
-        }
-      },
-      "image/jpeg",
-      quality,
-    );
-  });
-}
-
-function parseJpegDimensions(arrayBuffer: ArrayBuffer): ImageDimensions | null {
-  const view = new DataView(arrayBuffer);
-  if (view.byteLength < 4 || view.getUint16(0, false) !== TAGS.JPEG_START) {
-    return null;
-  }
-
-  let offset = 2;
-  while (offset + 4 <= view.byteLength) {
-    const marker = view.getUint16(offset, false);
-    offset += 2;
-
-    if (marker === TAGS.START_OF_SCAN || marker === TAGS.END_OF_IMAGE) {
-      break;
-    }
-
-    if ((marker & TAGS.VALID_MARKER_PREFIX) !== TAGS.VALID_MARKER_PREFIX) {
-      break;
-    }
-
-    const segmentLength = view.getUint16(offset, false);
-    const isStartOfFrame =
-      (marker >= 0xffc0 && marker <= 0xffc3) ||
-      (marker >= 0xffc5 && marker <= 0xffc7) ||
-      (marker >= 0xffc9 && marker <= 0xffcb) ||
-      (marker >= 0xffcd && marker <= 0xffcf);
-
-    if (isStartOfFrame && offset + 7 <= view.byteLength) {
-      return {
-        height: view.getUint16(offset + 3, false),
-        width: view.getUint16(offset + 5, false),
-      };
-    }
-
-    offset += segmentLength;
-  }
-
-  return null;
-}
-
-export function normalizeRenderedExifSegment(
-  segment: Uint8Array,
-  dimensions: ImageDimensions,
-) {
-  if (
-    segment.length < 18 ||
-    ((segment[0] << 8) | segment[1]) !== TAGS.APP1_MARKER
-  ) {
-    return segment;
-  }
-
-  const updated = segment.slice();
-  const view = new DataView(updated.buffer);
-  const exifPayloadOffset = 4;
-  if (
-    view.getUint32(exifPayloadOffset, false) !== TAGS.EXIF_HEADER ||
-    view.getUint16(exifPayloadOffset + 4, false) !== 0
-  ) {
-    return segment;
-  }
-
-  const tiffStartOffset = exifPayloadOffset + 6;
-  const byteOrder = view.getUint16(tiffStartOffset, false);
-  const littleEndian = byteOrder === TAGS.LITTLE_ENDIAN;
-  if (
-    (!littleEndian && byteOrder !== TAGS.BIG_ENDIAN) ||
-    view.getUint16(tiffStartOffset + 2, littleEndian) !== 42
-  ) {
-    return segment;
-  }
-
-  const firstIFDOffset =
-    tiffStartOffset + view.getUint32(tiffStartOffset + 4, littleEndian);
-
-  function findEntry(ifdOffset: number, tag: number) {
-    if (ifdOffset < tiffStartOffset || ifdOffset + 2 > view.byteLength) {
-      return null;
-    }
-    const count = view.getUint16(ifdOffset, littleEndian);
-    for (let index = 0; index < count; index++) {
-      const entryOffset = ifdOffset + 2 + index * 12;
-      if (entryOffset + 12 > view.byteLength) {
-        return null;
-      }
-      if (view.getUint16(entryOffset, littleEndian) === tag) {
-        return entryOffset;
-      }
-    }
-    return null;
-  }
-
-  function updateUnsignedTag(ifdOffset: number, tag: number, value: number) {
-    const entryOffset = findEntry(ifdOffset, tag);
-    if (entryOffset === null) {
-      return;
-    }
-    const type = view.getUint16(entryOffset + 2, littleEndian);
-    const count = view.getUint32(entryOffset + 4, littleEndian);
-    if (count !== 1) {
-      return;
-    }
-    if (type === 3 && value <= 0xffff) {
-      view.setUint16(entryOffset + 8, value, littleEndian);
-    } else if (type === 4) {
-      view.setUint32(entryOffset + 8, value, littleEndian);
-    }
-  }
-
-  updateUnsignedTag(firstIFDOffset, TAGS.Orientation, 1);
-
-  const exifPointerEntry = findEntry(firstIFDOffset, TAGS.ExifIFDPointer);
-  if (exifPointerEntry !== null) {
-    const exifIFDOffset =
-      tiffStartOffset + view.getUint32(exifPointerEntry + 8, littleEndian);
-    updateUnsignedTag(exifIFDOffset, TAGS.ExifImageWidth, dimensions.width);
-    updateUnsignedTag(exifIFDOffset, TAGS.ExifImageHeight, dimensions.height);
-  }
-
-  return updated;
-}
-
-function createJpegRenderSource(
-  arrayBuffer: ArrayBuffer,
-  structure: JpegStructure,
-) {
-  const encodedDimensions = parseJpegDimensions(arrayBuffer);
-  if (!encodedDimensions) {
-    return new Blob([arrayBuffer], { type: "image/jpeg" });
-  }
-
-  const bytes = new Uint8Array(arrayBuffer);
-  const parts: BlobPart[] = [];
-  let cursor = 0;
-  let replacedExif = false;
-  for (const range of structure.metadataRanges) {
-    const segment = bytes.subarray(range.start, range.end);
-    const normalized = normalizeRenderedExifSegment(segment, encodedDimensions);
-    if (normalized === segment) {
-      continue;
-    }
-    parts.push(bytes.subarray(cursor, range.start), normalized as BlobPart);
-    cursor = range.end;
-    replacedExif = true;
-  }
-  if (!replacedExif) {
-    return new Blob([arrayBuffer], { type: "image/jpeg" });
-  }
-  parts.push(bytes.subarray(cursor));
-  return new Blob(parts, { type: "image/jpeg" });
-}
 
 function getFileRenderSource(file: LoadedFile) {
+  if (file.heic) {
+    return file.heic.previewSource;
+  }
   if (!file.jpegStructure) {
     file.jpegStructure = scanJpegStructure(file.workingBuffer);
   }
   return createJpegRenderSource(file.workingBuffer, file.jpegStructure);
 }
 
-async function getEditedBlob(file: LoadedFile) {
+function createExportSource(file: LoadedFile): ExportSource {
+  if (file.heic) {
+    return {
+      format: "heic",
+      bytes: file.heic.bytes,
+      doc: file.heic.doc,
+      carrier: file.workingBuffer,
+      pristineTiff: file.heic.pristineTiff,
+    };
+  }
+  if (!file.jpegStructure) {
+    file.jpegStructure = scanJpegStructure(file.workingBuffer);
+  }
+  return {
+    format: "jpeg",
+    buffer: file.workingBuffer,
+    structure: file.jpegStructure,
+    orientation: file.orientation ?? 1,
+  };
+}
+
+/** What saving this photo as currently configured would do, and what it cannot do safely. */
+function getExportPlan(file: LoadedFile): ExportPlan {
+  const size = getRequestedDimensions(file);
+  const hasOverlay =
+    isTimestampOverlayEnabled(file) && getTimestampDate(file) !== null;
+  return planExport({
+    source: file.format,
+    output: file.outputFormat,
+    changesPixels: hasOverlay || dimensionsChanged(file.dimensions, size),
+    size,
+    heic: file.heic?.doc.image,
+    jpegUnsupported:
+      file.format === "jpeg" && file.outputFormat !== "jpeg"
+        ? describeUnsupportedJpegData(file.workingBuffer)
+        : undefined,
+    xmpBytes:
+      file.heic?.doc.xmp && !file.xmpRemoved
+        ? file.heic.doc.xmp.packet.length
+        : undefined,
+  });
+}
+
+export async function getEditedBlob(file: LoadedFile) {
   applyFormToWorkingBuffer(file);
   const requestedDimensions = getRequestedDimensions(file);
   const timestampDate = getTimestampDate(file);
   const hasOverlay = isTimestampOverlayEnabled(file) && !!timestampDate;
   const hasResize = dimensionsChanged(file.dimensions, requestedDimensions);
+  const label =
+    hasOverlay && timestampDate
+      ? createLabelSpec({
+          date: timestampDate,
+          addressLines: getTimestampAddressLines(file),
+        })
+      : undefined;
 
-  if (!hasOverlay && !hasResize) {
-    return file.xmpRemoved
-      ? createJpegBlobWithoutXmp(
-          file.workingBuffer,
-          file.jpegStructure?.xmpRanges,
-        )
-      : new Blob([file.workingBuffer], { type: "image/jpeg" });
+  if (file.format === "jpeg" && file.outputFormat === "jpeg") {
+    if (!hasOverlay && !hasResize) {
+      return file.xmpRemoved
+        ? createJpegBlobWithoutXmp(
+            file.workingBuffer,
+            file.jpegStructure?.xmpRanges,
+          )
+        : new Blob([file.workingBuffer], { type: IMAGE_FORMATS.jpeg.mime });
+    }
+
+    const metadataSegments = getFileMetadataSegments(file).map((segment) =>
+      normalizeRenderedExifSegment(segment, requestedDimensions),
+    );
+    const renderedBlob = await renderJpeg(
+      {
+        source: { kind: "encoded", blob: getFileRenderSource(file) },
+        width: requestedDimensions.width,
+        height: requestedDimensions.height,
+        orientation: file.orientation ?? 1,
+        label,
+        // The profile is copied to the output, so the pixels must stay in it.
+        colorConversion: hasJpegIccProfile(file.workingBuffer)
+          ? "none"
+          : "default",
+      },
+      hasOverlay ? 0.95 : 0.92,
+    );
+    const renderedBuffer = await renderedBlob.arrayBuffer();
+    return new Blob(
+      [insertJpegMetadataSegments(renderedBuffer, metadataSegments)],
+      { type: IMAGE_FORMATS.jpeg.mime },
+    );
   }
 
-  const metadataSegments = getFileMetadataSegments(file).map((segment) =>
-    normalizeRenderedExifSegment(segment, requestedDimensions),
-  );
-  const renderedBlob = await renderJpegInWorker(getFileRenderSource(file), {
-    width: requestedDimensions.width,
-    height: requestedDimensions.height,
-    quality: hasOverlay ? 0.95 : 0.92,
-    orientation: file.orientation ?? 1,
-    overlay:
-      hasOverlay && timestampDate
-        ? {
-            date: timestampDate,
-            addressLines: getTimestampAddressLines(file),
-          }
-        : undefined,
+  const plan = getExportPlan(file);
+  if (plan.blockers.length > 0) {
+    throw new ImageFormatError(
+      "unsupported-conversion",
+      `This photo cannot be saved as ${IMAGE_FORMATS[file.outputFormat].label}: ${plan.blockers.join("; ")}`,
+    );
+  }
+  const source = createExportSource(file);
+  if (source.format === "heic" && file.outputFormat === "heic" && plan.mode === "metadata") {
+    return new Blob(
+      [exportHeicMetadataOnly(source, !!file.xmpRemoved) as BlobPart],
+      { type: IMAGE_FORMATS.heic.mime },
+    );
+  }
+  return exportReencoded({
+    source,
+    output: file.outputFormat,
+    size: requestedDimensions,
+    label,
+    xmpRemoved: !!file.xmpRemoved,
   });
-  const renderedBuffer = await renderedBlob.arrayBuffer();
-  return new Blob(
-    [insertJpegMetadataSegments(renderedBuffer, metadataSegments)],
-    { type: "image/jpeg" },
-  );
+}
+
+/** `message` as a sentence: ends in exactly one full stop. */
+function asSentence(message: string) {
+  return /[.!?]$/.test(message) ? message : `${message}.`;
+}
+
+/** Tells the user why a photo could not be saved. Nothing is downloaded in that case. */
+function reportExportFailure(error: unknown, filename: string) {
+  console.error(`Could not save ${filename}`, error);
+  status.textContent =
+    error instanceof ImageFormatError
+      ? `Could not save ${filename}. ${asSentence(error.message)}`
+      : `Could not save ${filename}.`;
+}
+
+/** What went wrong with a photo, without saying what to do about it. */
+function describeExportCause(error: unknown) {
+  return error instanceof ImageFormatError
+    ? asSentence(error.message)
+    : "Something went wrong while preparing it.";
+}
+
+/** Why a photo could not be saved, and what to do, for the progress toast. */
+function describeExportFailure(error: unknown) {
+  return error instanceof ImageFormatError
+    ? describeExportCause(error)
+    : `${describeExportCause(error)} Try again.`;
+}
+
+/**
+ * Marks a button as busy. It stays focusable, so keyboard focus is not lost
+ * mid-action, but pressing it again does nothing until the work finishes.
+ */
+function setButtonBusy(button: HTMLButtonElement | undefined, busy: boolean) {
+  if (busy) {
+    button?.setAttribute("aria-disabled", "true");
+  } else {
+    button?.removeAttribute("aria-disabled");
+  }
+}
+
+/** Starts a progress toast for saving one photo and marks the photo as being saved. */
+function beginSavingPhoto(file: LoadedFile, title: string) {
+  photosBeingSaved.add(file.id);
+  setButtonBusy(file.elements?.downloadButton, true);
+  return downloadToasts.begin({ title });
+}
+
+function endSavingPhoto(file: LoadedFile) {
+  photosBeingSaved.delete(file.id);
+  setButtonBusy(file.elements?.downloadButton, false);
 }
 
 function triggerBlobDownload(blob: Blob, filename: string) {
@@ -1812,10 +1389,56 @@ function triggerBlobDownload(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
+/**
+ * Shows the output format and, for anything other than a plain save, what the
+ * export will and will not carry over. Refreshed whenever a setting that
+ * changes the plan (size, timestamp label, format) changes.
+ */
+function updateFormatPanel(file: LoadedFile) {
+  const elements = file.elements;
+  if (!elements) {
+    return;
+  }
+  const plan = getExportPlan(file);
+  const source = IMAGE_FORMATS[file.format].label;
+  const output = IMAGE_FORMATS[file.outputFormat].label;
+  const summary = elements.formatPanel.querySelector("summary");
+  if (summary) {
+    summary.textContent = [
+      `Format: ${output}`,
+      file.outputFormat !== file.format ? ` (converted from ${source})` : "",
+      plan.blockers.length ? " – cannot be saved this way" : "",
+    ].join("");
+  }
+  elements.formatSelect.value = file.outputFormat;
+
+  const items: HTMLLIElement[] = [];
+  const addItem = (text: string, className?: string) => {
+    const item = document.createElement("li");
+    item.textContent = text;
+    if (className) {
+      item.className = className;
+    }
+    items.push(item);
+  };
+  plan.blockers.forEach((blocker) => addItem(`Cannot save: ${blocker}.`, "format-blocker"));
+  if (plan.dropped.length) {
+    addItem(`Not carried over: ${plan.dropped.join("; ")}.`, "format-dropped");
+  }
+  plan.notes.forEach((note) => addItem(note));
+  elements.formatNotes.replaceChildren(...items);
+  elements.formatNotes.hidden = items.length === 0;
+  // Blockers are the one thing worth interrupting for.
+  if (plan.blockers.length) {
+    elements.formatPanel.open = true;
+  }
+}
+
 function schedulePreviewRefresh(file: LoadedFile) {
   if (!file.elements) {
     return;
   }
+  updateFormatPanel(file);
 
   if (file.previewStateKey === getPreviewStateKey(file)) {
     return;
@@ -1846,22 +1469,22 @@ async function refreshFilePreview(file: LoadedFile) {
   try {
     const dimensions = getRequestedDimensions(file);
     const timestampDate = getTimestampDate(file);
-    const blob = await renderJpegInWorker(
-      getFileRenderSource(file),
+    const blob = await renderJpeg(
       {
+        source: { kind: "encoded", blob: getFileRenderSource(file) },
         width: dimensions.width,
         height: dimensions.height,
         maxEdge: PREVIEW_MAX_EDGE,
-        quality: 0.86,
         orientation: file.orientation ?? 1,
-        overlay:
+        label:
           isTimestampOverlayEnabled(file) && timestampDate
-            ? {
+            ? createLabelSpec({
                 date: timestampDate,
                 addressLines: getTimestampAddressLines(file),
-              }
+              })
             : undefined,
       },
+      0.86,
       file,
     );
     if (file.previewRenderToken !== token || !file.elements) {
@@ -1970,7 +1593,7 @@ function canShareFiles(file: LoadedFile) {
   }
 
   const shareFile = new File([""], getDownloadFilename(file), {
-    type: "image/jpeg",
+    type: IMAGE_FORMATS[file.outputFormat].mime,
   });
   return navigator.canShare({ files: [shareFile] });
 }
@@ -2155,56 +1778,132 @@ export async function createStoredZip(
 }
 
 async function downloadAllLoadedFiles() {
-  if (!loadedFiles.length) {
+  if (!loadedFiles.length || batchBeingSaved) {
     return;
   }
 
-  const names = getUniqueFilenames(
-    loadedFiles.map((file) => getDownloadFilename(file)),
-  );
-  const entries: { name: string; data: Uint8Array }[] = [];
-  for (let index = 0; index < loadedFiles.length; index++) {
-    status.textContent = `Preparing ${index + 1} of ${loadedFiles.length}…`;
-    const editedBlob = await getEditedBlob(loadedFiles[index]);
-    entries.push({
-      name: names[index],
-      data: new Uint8Array(await editedBlob.arrayBuffer()),
-    });
-    await yieldToMainThread();
-  }
+  batchBeingSaved = true;
+  setButtonBusy(downloadAllButton, true);
+  // Work from the photos as they were when the button was pressed, so photos
+  // added or removed meanwhile cannot shift the names or the order.
+  const batch = [...loadedFiles];
+  const names = getUniqueFilenames(batch.map((file) => getDownloadFilename(file)));
+  const task = downloadToasts.begin({
+    title: `Preparing 1 of ${batch.length}…`,
+    items: names,
+  });
+  task.setProgress(0, batch.length);
 
-  status.textContent = "Building ZIP…";
-  const archive = await createStoredZip(entries);
-  triggerBlobDownload(archive, "exif-edits.zip");
-  status.textContent = `Downloaded ${entries.length} file(s) as ZIP.`;
+  try {
+    const entries: { name: string; data: Uint8Array }[] = [];
+    for (let index = 0; index < batch.length; index++) {
+      const file = batch[index];
+      if (!loadedFiles.includes(file)) {
+        // Cleared while the ZIP was being prepared: it is no longer wanted.
+        task.setItem(index, "skipped", "Removed");
+        task.setProgress(index + 1, batch.length);
+        continue;
+      }
+
+      status.textContent = `Preparing ${index + 1} of ${batch.length}…`;
+      task.setTitle(`Preparing ${index + 1} of ${batch.length}…`);
+      task.setItem(index, "working");
+      try {
+        const editedBlob = await getEditedBlob(file);
+        entries.push({
+          name: names[index],
+          data: new Uint8Array(await editedBlob.arrayBuffer()),
+        });
+      } catch (error) {
+        // A ZIP with a photo silently missing would be worse than no ZIP.
+        reportExportFailure(error, names[index]);
+        status.textContent = `${status.textContent} Nothing was downloaded.`;
+        task.setItem(index, "failed");
+        for (let rest = index + 1; rest < batch.length; rest++) {
+          task.setItem(rest, "skipped", "Not prepared");
+        }
+        task.fail(
+          `Could not save ${names[index]}`,
+          `${describeExportCause(error)} Nothing was downloaded. ${
+            error instanceof ImageFormatError
+              ? "Fix or remove that photo, then try again."
+              : "Try again, or remove that photo."
+          }`,
+        );
+        return;
+      }
+      task.setItem(index, "done");
+      task.setProgress(index + 1, batch.length);
+      await yieldToMainThread();
+    }
+
+    status.textContent = "Building ZIP…";
+    task.setTitle("Building ZIP…");
+    task.setIndeterminate();
+    const archive = await createStoredZip(entries);
+    triggerBlobDownload(archive, "exif-edits.zip");
+    status.textContent = `Downloaded ${entries.length} file(s) as ZIP.`;
+    task.succeed(
+      "exif-edits.zip is ready",
+      `${entries.length} photo${entries.length === 1 ? "" : "s"}. Handed to your browser to save.`,
+    );
+  } catch (error) {
+    console.error("Could not build the ZIP", error);
+    status.textContent = "Could not build the ZIP. Nothing was downloaded.";
+    task.fail(
+      "Could not build the ZIP",
+      "Something went wrong after the photos were prepared. Nothing was downloaded. Try again.",
+    );
+  } finally {
+    batchBeingSaved = false;
+    setButtonBusy(downloadAllButton, false);
+  }
 }
 
 async function shareLoadedFile(fileId: string) {
   const file = loadedFiles.find((item) => item.id === fileId);
-  if (!file || !canShareFiles(file)) {
+  if (!file || !canShareFiles(file) || photosBeingSaved.has(fileId)) {
     return;
   }
 
+  const task = beginSavingPhoto(
+    file,
+    `Preparing ${getDownloadFilename(file)}…`,
+  );
   try {
     const sharedFile = new File(
       [await getEditedBlob(file)],
       getDownloadFilename(file),
       {
-        type: "image/jpeg",
+        type: IMAGE_FORMATS[file.outputFormat].mime,
       },
     );
+    // Sharing waits on the person choosing a destination, not on this page.
+    task.setTitle("Waiting for the share sheet…");
     await navigator.share({
       files: [sharedFile],
       title: getDownloadFilename(file),
     });
     status.textContent = `Shared ${getDownloadFilename(file)}.`;
+    task.succeed(`Shared ${getDownloadFilename(file)}`);
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") {
+      // The share sheet was dismissed: nothing happened, so nothing to report.
+      task.dismiss();
       return;
     }
 
     console.error(error);
-    status.textContent = "Share failed.";
+    status.textContent =
+      error instanceof ImageFormatError
+        ? `Share failed. ${asSentence(error.message)}`
+        : "Share failed.";
+    task.fail(
+      `Could not share ${getDownloadFilename(file)}`,
+      describeExportFailure(error),
+    );
+  } finally {
+    endSavingPhoto(file);
   }
 }
 
@@ -2360,13 +2059,16 @@ async function createThumbnailUrl(
   orientation: number,
 ) {
   try {
-    const thumbnail = await renderJpegInWorker(source, {
-      width: dimensions.width,
-      height: dimensions.height,
-      orientation,
-      maxEdge: THUMBNAIL_MAX_EDGE,
-      quality: 0.82,
-    });
+    const thumbnail = await renderJpeg(
+      {
+        source: { kind: "encoded", blob: source },
+        width: dimensions.width,
+        height: dimensions.height,
+        orientation,
+        maxEdge: THUMBNAIL_MAX_EDGE,
+      },
+      0.82,
+    );
     return URL.createObjectURL(thumbnail);
   } catch (error) {
     console.warn("Thumbnail generation failed", error);
@@ -2374,22 +2076,9 @@ async function createThumbnailUrl(
   }
 }
 
-async function processImportedFile(file: File): Promise<LoadedFile> {
-  const workingBuffer = await file.arrayBuffer();
-  const encodedDimensions = parseJpegDimensions(workingBuffer) ?? {
-    width: 0,
-    height: 0,
-  };
-  const orientation = parseExifOrientation(workingBuffer);
-  const dimensions = getDisplayDimensions(encodedDimensions, orientation);
-  const jpegStructure = scanJpegStructure(workingBuffer);
-  const thumbnailPromise = createThumbnailUrl(
-    createJpegRenderSource(workingBuffer, jpegStructure),
-    dimensions,
-    orientation,
-  );
+/** The date fields of an image's Exif, plus the file's modification time when it has none. */
+function readImportedFields(workingBuffer: ArrayBuffer, file: File): EXIFField[] {
   let fileFields: EXIFField[] = [];
-  const xmpMetadata = parseXmpMetadata(workingBuffer);
 
   try {
     fileFields = parseExifDates(workingBuffer);
@@ -2425,11 +2114,31 @@ async function processImportedFile(file: File): Promise<LoadedFile> {
       _fromFileSystem: true,
     });
   }
+  return fileFields;
+}
+
+async function importJpeg(file: File, workingBuffer: ArrayBuffer): Promise<LoadedFile> {
+  const encodedDimensions = parseJpegDimensions(workingBuffer) ?? {
+    width: 0,
+    height: 0,
+  };
+  const orientation = parseExifOrientation(workingBuffer);
+  const dimensions = getDisplayDimensions(encodedDimensions, orientation);
+  const jpegStructure = scanJpegStructure(workingBuffer);
+  const thumbnailPromise = createThumbnailUrl(
+    createJpegRenderSource(workingBuffer, jpegStructure),
+    dimensions,
+    orientation,
+  );
+  const xmpMetadata = parseXmpMetadata(workingBuffer);
+  const fileFields = readImportedFields(workingBuffer, file);
 
   const loadedFile: LoadedFile = {
     id: crypto.randomUUID(),
     filename: file.name,
     originalFilename: file.name,
+    format: "jpeg",
+    outputFormat: "jpeg",
     workingBuffer,
     dimensions,
     orientation,
@@ -2444,19 +2153,120 @@ async function processImportedFile(file: File): Promise<LoadedFile> {
   return loadedFile;
 }
 
+/** Largest edge of the JPEG that stands in for a HEIC in previews and thumbnails. */
+const HEIC_PREVIEW_MASTER_EDGE = 2400;
+
+/**
+ * Browsers cannot show HEIC, so previews use a JPEG made from the decoded pixels.
+ * It is only a picture to look at; exports always start from the original file.
+ */
+async function createHeicPreviewSource(pixels: PixelBuffer, colour: HeicColour) {
+  const master = await renderJpeg(
+    {
+      source: { kind: "pixels", pixels },
+      width: pixels.width,
+      height: pixels.height,
+      maxEdge: HEIC_PREVIEW_MASTER_EDGE,
+    },
+    0.92,
+  );
+  if (colour.kind !== "icc") {
+    return master;
+  }
+  // Attach the profile so the preview is colour-managed like the original.
+  return new Blob(
+    [insertJpegMetadataSegments(await master.arrayBuffer(), makeIccSegments(colour.profile))],
+    { type: IMAGE_FORMATS.jpeg.mime },
+  );
+}
+
+async function importHeic(file: File, buffer: ArrayBuffer): Promise<LoadedFile> {
+  const bytes = new Uint8Array(buffer);
+  // Throws an ImageFormatError for anything that cannot be handled safely.
+  const doc = parseHeic(bytes);
+  const tiff = getHeicExifTiff(doc);
+  if (tiff && tiff.length > MAX_CARRIER_TIFF) {
+    throw new ImageFormatError(
+      "unsupported-metadata",
+      "The Exif metadata is too large to edit safely",
+    );
+  }
+  const carrier = createMetadataCarrier({ tiff, xmp: doc.xmp?.packet });
+  const dimensions = {
+    width: doc.image.displayWidth,
+    height: doc.image.displayHeight,
+  };
+
+  const pixels = await getHeicCodec().decode(bytes);
+  if (pixels.width !== dimensions.width || pixels.height !== dimensions.height) {
+    throw new ImageFormatError(
+      "decode-failed",
+      "The decoded image does not match the size stored in the file",
+    );
+  }
+  const previewSource = await createHeicPreviewSource(pixels, doc.image.colour);
+  const thumbnailUrl = await createThumbnailUrl(previewSource, dimensions, 1);
+  const fileFields = readImportedFields(carrier.buffer, file);
+
+  const loadedFile: LoadedFile = {
+    id: crypto.randomUUID(),
+    filename: file.name,
+    originalFilename: file.name,
+    format: "heic",
+    outputFormat: "heic",
+    workingBuffer: carrier.buffer,
+    dimensions,
+    // The decoder has applied irot/imir, so the pixels are already upright.
+    orientation: 1,
+    heic: { bytes, doc, pristineTiff: null, previewSource },
+    parsedFields: fileFields,
+    xmpMetadata: parseXmpMetadata(carrier.buffer),
+    xmpRemoved: false,
+    jpegStructure: scanJpegStructure(carrier.buffer),
+    previewUrl: URL.createObjectURL(previewSource),
+    thumbnailUrl,
+  };
+  expandSoftwareFieldCapacity(loadedFile);
+  // Compared against at export time to tell whether the user changed any Exif.
+  loadedFile.heic!.pristineTiff = getExifTiff(loadedFile.workingBuffer);
+  return loadedFile;
+}
+
+export async function processImportedFile(file: File): Promise<LoadedFile> {
+  const buffer = await file.arrayBuffer();
+  const format = detectImageFormat(new Uint8Array(buffer));
+  if (!format) {
+    throw new ImageFormatError(
+      "not-an-image",
+      "This file is not a JPEG or HEIC image",
+    );
+  }
+  return format === "heic" ? importHeic(file, buffer) : importJpeg(file, buffer);
+}
+
+const SUPPORTED_FILE_PATTERN = /\.(jpe?g|heic|heif)$/i;
+
+function isSupportedImageFile(file: File) {
+  return (
+    SUPPORTED_FILE_PATTERN.test(file.name) ||
+    IMAGE_FORMAT_IDS.some((id) =>
+      IMAGE_FORMATS[id].importMimeTypes.includes(file.type),
+    )
+  );
+}
+
 async function handleFileList(list: FileList | null) {
   if (!list || list.length === 0) {
     alert("No file selected.");
     return;
   }
 
-  const files = Array.from(list).filter(
-    (file) => file.type === "image/jpeg" || /\.jpe?g$/i.test(file.name),
-  );
+  const files = Array.from(list).filter(isSupportedImageFile);
   if (!files.length) {
-    alert("Only JPEG images are supported by this demo.");
+    alert("Only JPEG and HEIC images are supported.");
     return;
   }
+  const skipped = list.length - files.length;
 
   const importEntries = files.map((file) => ({
     file,
@@ -2475,12 +2285,20 @@ async function handleFileList(list: FileList | null) {
       console.error("Could not import photo", error);
       entry.placeholder.setAttribute("aria-busy", "false");
       entry.placeholder.classList.add("import-failed");
-      entry.placeholder.lastElementChild!.textContent = "Could not read photo.";
+      // Say why when it is a known limitation; the file itself is never changed.
+      entry.placeholder.lastElementChild!.textContent =
+        error instanceof ImageFormatError
+          ? `Could not open this photo: ${asSentence(error.message)}`
+          : "Could not read photo.";
     } finally {
       pendingImportCount--;
       updateStatus();
     }
   });
+
+  if (skipped > 0) {
+    status.textContent = `${status.textContent} Skipped ${skipped} file(s) that are not JPEG or HEIC images.`;
+  }
 
   if (fileInput) {
     fileInput.value = "";
@@ -2567,7 +2385,7 @@ function removeLoadedFile(fileId: string) {
 
 async function downloadLoadedFile(fileId: string) {
   const file = loadedFiles.find((item) => item.id === fileId);
-  if (!file) {
+  if (!file || photosBeingSaved.has(fileId)) {
     return;
   }
 
@@ -2577,8 +2395,17 @@ async function downloadLoadedFile(fileId: string) {
   }
 
   const filename = getDownloadFilename(file);
-  triggerBlobDownload(await getEditedBlob(file), filename);
-  status.textContent = `Downloaded ${filename}.`;
+  const task = beginSavingPhoto(file, `Preparing ${filename}…`);
+  try {
+    triggerBlobDownload(await getEditedBlob(file), filename);
+    status.textContent = `Downloaded ${filename}.`;
+    task.succeed(`${filename} is ready`, "Handed to your browser to save.");
+  } catch (error) {
+    reportExportFailure(error, filename);
+    task.fail(`Could not save ${filename}`, describeExportFailure(error));
+  } finally {
+    endSavingPhoto(file);
+  }
 }
 
 function openImageModal(imageUrl: string) {
@@ -4564,8 +4391,24 @@ export function renderFields(file: LoadedFile, form: HTMLFormElement) {
     }
   });
 
+  markFormInputsApplied(form);
   setupGpsEditor(file);
 }
+
+/**
+ * Remembers what each input held when it was last written to (or read from)
+ * the Exif buffer. Saves that involve HEIC use it to leave alone every field the
+ * user did not change, so that they never round coordinates or altitude on their own.
+ */
+function markFormInputsApplied(form: HTMLFormElement) {
+  form
+    .querySelectorAll<HTMLInputElement>('[data-field-input="true"]')
+    .forEach((input) => {
+      input.dataset.applied = input.value;
+    });
+}
+
+const GPS_TIME_FIELDS = new Set(["GPSDateStamp", "GPSTimeStamp", "GPSDateTime"]);
 
 function getSyncSourceField(file: LoadedFile) {
   return (
@@ -4945,6 +4788,7 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
   const timestampToggleRow = document.createElement("label");
   const timestampEnabledInput = document.createElement("input");
   const applyTimestampLabelButton = document.createElement("button");
+  const applyTimestampLabelToAllButton = document.createElement("button");
   const timestampAddressInputs = Array.from({ length: 4 }, () =>
     document.createElement("input"),
   );
@@ -4958,6 +4802,12 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
   const dimensionLockRow = document.createElement("label");
   const dimensionLockInput = document.createElement("input");
   const dimensionResetButton = document.createElement("button");
+  const formatPanel = document.createElement("details");
+  const formatSummary = document.createElement("summary");
+  const formatBody = document.createElement("div");
+  const formatSelectRow = document.createElement("label");
+  const formatSelect = document.createElement("select");
+  const formatNotes = document.createElement("ul");
   const devicePanel = document.createElement("details");
   const deviceSummary = document.createElement("summary");
   const deviceGrid = document.createElement("div");
@@ -5067,6 +4917,14 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
     "Copy timestamp label from matching photo",
   );
   applyTimestampLabelButton.hidden = true;
+  applyTimestampLabelToAllButton.type = "button";
+  applyTimestampLabelToAllButton.className = "ghost timestamp-apply-button";
+  applyTimestampLabelToAllButton.textContent = "Copy timestamp label to all";
+  applyTimestampLabelToAllButton.setAttribute(
+    "aria-label",
+    "Copy timestamp label to all other photos",
+  );
+  applyTimestampLabelToAllButton.hidden = true;
   timestampAddressInputs.forEach((input, index) => {
     input.type = "text";
     input.className = "timestamp-address-input";
@@ -5101,6 +4959,24 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
   dimensionResetButton.type = "button";
   dimensionResetButton.className = "ghost";
   dimensionResetButton.textContent = "Reset";
+  formatPanel.className = "format-panel";
+  formatSummary.className = "format-summary";
+  formatBody.className = "format-body";
+  formatSelectRow.className = "device-field";
+  formatSelectRow.textContent = "Save as";
+  formatSelect.className = "device-select";
+  formatSelect.setAttribute("aria-label", "Output format");
+  IMAGE_FORMAT_IDS.forEach((id) => {
+    const option = document.createElement("option");
+    option.value = id;
+    option.textContent =
+      id === file.format
+        ? `${IMAGE_FORMATS[id].label} (original format)`
+        : IMAGE_FORMATS[id].label;
+    formatSelect.appendChild(option);
+  });
+  formatSelect.value = file.outputFormat;
+  formatNotes.className = "format-notes";
   devicePanel.className = "device-panel";
   deviceSummary.className = "device-summary";
   deviceSummary.textContent = "Device";
@@ -5291,6 +5167,15 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
       }
     }
   });
+  applyTimestampLabelToAllButton.addEventListener("click", () => {
+    const hadFocus = document.activeElement === applyTimestampLabelToAllButton;
+    applyTimestampLabelToAllPhotos();
+    // The button is hidden once the label is shared; keep keyboard focus nearby
+    // (a checkbox, so touch devices do not pop up a keyboard).
+    if (hadFocus) {
+      timestampEnabledInput.focus({ preventScroll: true });
+    }
+  });
   form.addEventListener("input", () => {
     schedulePreviewRefresh(file);
   });
@@ -5348,6 +5233,12 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
     dimensionHeightInput.value = file.dimensions.height.toString();
     updateDimensionsSummary();
     schedulePreviewRefresh(file);
+  });
+  formatSelect.addEventListener("change", () => {
+    file.outputFormat = formatSelect.value as ImageFormatId;
+    updateFormatPanel(file);
+    finishFilenameEdit(file);
+    status.textContent = `${getDownloadFilename(file)} will be saved as ${IMAGE_FORMATS[file.outputFormat].label}.`;
   });
   deviceSelect.addEventListener("change", () => {
     if (!deviceSelect.value) {
@@ -5446,6 +5337,7 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
   timestampSummary.appendChild(timestampClipboardActions);
   timestampGrid.appendChild(timestampToggleRow);
   timestampGrid.appendChild(applyTimestampLabelButton);
+  timestampGrid.appendChild(applyTimestampLabelToAllButton);
   timestampAddressInputs.forEach((input) => timestampGrid.appendChild(input));
   timestampGrid.appendChild(timestampPasteError);
   timestampPanel.appendChild(timestampSummary);
@@ -5460,6 +5352,11 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
   dimensionsGrid.appendChild(dimensionResetButton);
   dimensionsPanel.appendChild(dimensionsHeading);
   dimensionsPanel.appendChild(dimensionsGrid);
+  formatSelectRow.appendChild(formatSelect);
+  formatBody.appendChild(formatSelectRow);
+  formatBody.appendChild(formatNotes);
+  formatPanel.appendChild(formatSummary);
+  formatPanel.appendChild(formatBody);
   deviceSelectRow.appendChild(deviceSelect);
   deviceGrid.prepend(deviceSelectRow);
   devicePanel.appendChild(deviceSummary);
@@ -5471,6 +5368,7 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
     timestampEnabledInput,
     timestampAddressInputs,
     applyTimestampLabelButton,
+    applyTimestampLabelToAllButton,
     timestampCopyButton,
     timestampPasteButton,
     timestampPasteError,
@@ -5478,6 +5376,9 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
     dimensionWidthInput,
     dimensionHeightInput,
     dimensionLockInput,
+    formatPanel,
+    formatSelect,
+    formatNotes,
     devicePanel,
     deviceSelect,
     devicePropertyInputs,
@@ -5495,6 +5396,7 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
     gpsHint: gpsHintEl,
     xmpPanel,
     syncButton,
+    downloadButton,
     clearXmpButton,
     filenameInput,
     filenameLabel,
@@ -5521,6 +5423,7 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
   editorPanel.appendChild(devicePanel);
   editorPanel.appendChild(timestampPanel);
   editorPanel.appendChild(dimensionsPanel);
+  editorPanel.appendChild(formatPanel);
   renderXmpPanel(file, xmpPanel);
   editorPanel.appendChild(xmpPanel);
   actions.appendChild(syncButton);
@@ -5538,6 +5441,7 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
 
   renderFields(file, form);
   updateDevicePanel(file);
+  updateFormatPanel(file);
   file.previewStateKey = getPreviewStateKey(file);
   refreshLoadedFileControls();
   refreshTimestampLabelApplyButtons();
@@ -5648,12 +5552,30 @@ export function applyFormToWorkingBuffer(file: LoadedFile) {
   let dv = new DataView(file.workingBuffer);
   let littleEndian = getExifLittleEndian(dv);
   const photoTimezoneOffset = getPreferredPhotoOffset(parsedFields);
+  // Whenever HEIC is involved (opened as one, or saved as one) write just the fields
+  // the user changed, so a conversion carries the metadata exactly; JPEG to JPEG
+  // keeps writing the whole form as it always has. The GPS date and time are derived
+  // from each other, so they are written together.
+  const skipUnchanged = file.format === "heic" || file.outputFormat === "heic";
+  const gpsTimeChanged =
+    skipUnchanged &&
+    Array.from(inputs).some(
+      (inp) =>
+        GPS_TIME_FIELDS.has(parsedFields[Number(inp.dataset.idx)]?.name) &&
+        inp.dataset.applied !== inp.value,
+    );
 
   inputs.forEach((inp: HTMLInputElement) => {
     const idx = Number(inp.dataset.idx);
 
     const field = parsedFields[idx];
     if (field._fromFileSystem) {
+      return;
+    }
+    if (
+      skipUnchanged &&
+      (GPS_TIME_FIELDS.has(field.name) ? !gpsTimeChanged : inp.dataset.applied === inp.value)
+    ) {
       return;
     }
 
@@ -5899,6 +5821,7 @@ export function applyFormToWorkingBuffer(file: LoadedFile) {
           : target.slice(0, count);
     }
   });
+  markFormInputsApplied(form);
 }
 
 type ExifRewriteEntry = {

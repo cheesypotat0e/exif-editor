@@ -1,5 +1,7 @@
-import { defineConfig } from "vite";
+import { createReadStream } from "node:fs";
+import { defineConfig, type Plugin } from "vite";
 import { viteSingleFile } from "vite-plugin-singlefile";
+import { CODEC_ASSETS } from "./scripts/codec-assets.mjs";
 
 const proxyConfig = {
   "/api/proxy/apple": {
@@ -28,8 +30,30 @@ const proxyConfig = {
   },
 };
 
+/** In dev, serve the HEIC codec files from node_modules at the URLs the production build uses. */
+function serveHeicCodecs(): Plugin {
+  return {
+    name: "serve-heic-codecs",
+    configureServer(server) {
+      server.middlewares.use("/codecs", (request, response, next) => {
+        const name = (request.url ?? "").split("?")[0].replace(/^\//, "");
+        const asset = CODEC_ASSETS.find((candidate) => candidate.url === name);
+        if (!asset) {
+          next();
+          return;
+        }
+        response.setHeader(
+          "Content-Type",
+          name.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/plain; charset=utf-8",
+        );
+        createReadStream(asset.file).pipe(response);
+      });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [viteSingleFile()],
+  plugins: [viteSingleFile(), serveHeicCodecs()],
   server: {
     proxy: proxyConfig,
   },
@@ -37,4 +61,3 @@ export default defineConfig({
     proxy: proxyConfig,
   },
 });
-

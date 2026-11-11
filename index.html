@@ -10,7 +10,7 @@
     <link rel="apple-touch-icon" href="icon.png" />
     <link rel="icon" type="image/png" href="icon.png" />
     <link rel="manifest" href="manifest.json" />
-    <title>Client-side EXIF Date Editor (JPEG only)</title>
+    <title>Client-side EXIF Date Editor (JPEG and HEIC)</title>
     <link rel="stylesheet" href="src/style.css" />
     <script src="src/main.ts" type="module"></script>
   </head>
@@ -19,26 +19,21 @@
       <h2>EXIF Date Editor</h2>
       <div class="intro">
         <p class="muted">
-          Edit EXIF date fields in a JPEG, directly in your browser.
+          Edit EXIF date fields in a JPEG or HEIC photo, directly in your browser.
         </p>
         <p class="muted">
           Supports ModifyDate, DateTimeOriginal, CreateDate, GPSDateStamp,
           and GPSTimeStamp when present.
         </p>
-        <div class="intro-points muted" aria-label="Key details">
-          <span class="intro-pill">Local EXIF edits</span>
-          <span class="intro-pill">No uploads</span>
-          <span class="intro-pill">Map tiles require internet</span>
-        </div>
       </div>
 
       <div id="uploader" class="upload" tabindex="0">
-        <div id="up-text">Drag and drop a JPEG, or click to choose one</div>
-        <div class="muted">Add one or more JPEGs. New drops append to the list.</div>
+        <div id="up-text">Drag and drop a JPEG or HEIC, or click to choose one</div>
+        <div class="muted">Add one or more JPEG or HEIC photos. New drops append to the list.</div>
         <input
           id="fileInput"
           type="file"
-          accept="image/jpeg"
+          accept="image/jpeg,image/heic,image/heif,.jpg,.jpeg,.heic,.heif"
           multiple
           style="display: none"
         />

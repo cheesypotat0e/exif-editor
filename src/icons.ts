@@ -3,9 +3,14 @@ import {
   ArrowUp,
   Calendar,
   Check,
+  Circle,
+  CircleAlert,
   ClipboardPaste,
   Copy,
+  Minus,
   Pencil,
+  Upload,
+  X,
   createElement,
 } from "lucide";
 
@@ -30,3 +35,8 @@ export const CALENDAR_ICON_SVG = iconMarkup(Calendar);
 export const EDIT_ICON_SVG = iconMarkup(Pencil);
 export const MOVE_UP_ICON_SVG = iconMarkup(ArrowUp);
 export const MOVE_DOWN_ICON_SVG = iconMarkup(ArrowDown);
+export const UPLOAD_ICON_SVG = iconMarkup(Upload);
+export const CLOSE_ICON_SVG = iconMarkup(X);
+export const ALERT_ICON_SVG = iconMarkup(CircleAlert);
+export const DASH_ICON_SVG = iconMarkup(Minus);
+export const CIRCLE_ICON_SVG = iconMarkup(Circle);

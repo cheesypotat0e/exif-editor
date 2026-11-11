@@ -8,9 +8,15 @@ importers:
 
   .:
     dependencies:
+      elheif:
+        specifier: 0.1.0
+        version: 0.1.0
       leaflet:
         specifier: ^1.9.4
         version: 1.9.4
+      libheif-js:
+        specifier: 1.23.5
+        version: 1.23.5
       lucide:
         specifier: ^1.35.0
         version: 1.35.0
@@ -33,6 +39,9 @@ importers:
       '@typescript/native':
         specifier: npm:typescript@^7.0.2
         version: typescript@7.0.2
+      exiftool-vendored:
+        specifier: ^37.1.0
+        version: 37.1.0
       jest:
         specifier: ^30.4.2
         version: 30.4.2(@types/node@26.1.2)(supports-color@8.1.1)
@@ -1644,6 +1653,9 @@ packages:
   electron-to-chromium@1.5.364:
     resolution: {integrity: sha512-G/dYE3+AYhyHwzTwg8UbnXf7zqMERYh7l2jJ3QujhFsH8agSYwtnGAR2aZ7f0AakIKJXd5En/Hre4igIUrdlYw==}
 
+  elheif@0.1.0:
+    resolution: {integrity: sha512-3gSMV3RuOY5pjT1xKzWRsl/UnV/40goB0Q/mIF1N2CsMe+gh73HHcuKg2XOFy362NOcW+C625aGvlTcQqFQUOg==}
+
   emittery@0.13.1:
     resolution: {integrity: sha512-DeWwawk6r5yR9jFgnDKYt4sLS0LmHJJi3ZOnb5/JdbYwj3nW+FxQnHIjhBKz8YLC7oRNPVM9NQ47I3CVx34eqQ==}
     engines: {node: '>=12'}
@@ -2071,6 +2083,10 @@ packages:
   leven@3.1.0:
     resolution: {integrity: sha512-qsda+H8jTaUaN/x5vzW2rzc+8Rw4TAQ/4KjB46IwK5VH+IlVeeeje/EoZRpiXvIqjFgK84QffqPztGI3VBLG1A==}
     engines: {node: '>=6'}
+
+  libheif-js@1.23.5:
+    resolution: {integrity: sha512-umXZPthnWZtF3iG/5mQG+AZ2V6i0UeYpo3z2CkggTEgL8dKmIIwJT6TDuAMuabXa1yTW8uJ1ZAgR+CxNTklYYw==}
+    engines: {node: '>=8.0.0'}
 
   lightningcss-android-arm64@1.33.0:
     resolution: {integrity: sha512-gEpRTalKdosp4Bb8qWtc2iOgE5SeIHlpS1up9bFq2wAyYhl1UdTObYiHe98zEM9SQvSoqQZ1IQD0JNpg3Ml5pg==}
@@ -4120,6 +4136,8 @@ snapshots:
 
   electron-to-chromium@1.5.364: {}
 
+  elheif@0.1.0: {}
+
   emittery@0.13.1: {}
 
   emoji-regex@8.0.0: {}
@@ -4757,6 +4775,8 @@ snapshots:
   leaflet@1.9.4: {}
 
   leven@3.1.0: {}
+
+  libheif-js@1.23.5: {}
 
   lightningcss-android-arm64@1.33.0:
     optional: true
