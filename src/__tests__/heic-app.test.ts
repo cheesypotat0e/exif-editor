@@ -391,7 +391,7 @@ describe("file names follow the output format", () => {
     ["holiday", "jpeg", "holiday.jpg"],
     ["holiday", "heic", "holiday.heic"],
     // Someone else's extension is their own choice.
-    ["holiday.png", "heic", "holiday.png"],
+    ["holiday.webp", "heic", "holiday.webp"],
     ["holiday.v2", "jpeg", "holiday.v2"],
   ] as const)("%s saved as %s becomes %s", (name, format, expected) => {
     expect(main.withFormatExtension(name, format)).toBe(expected);
@@ -408,8 +408,8 @@ describe("opening files", () => {
       Array.from(part<HTMLSelectElement>(card, 'select[aria-label="Output format"]').options).map(
         (option) => `${option.value}: ${option.textContent}`,
       );
-    expect(options(heic)).toEqual(["jpeg: JPEG", "heic: HEIC (original format)"]);
-    expect(options(jpeg)).toEqual(["jpeg: JPEG (original format)", "heic: HEIC"]);
+    expect(options(heic)).toEqual(["jpeg: JPEG", "heic: HEIC (original format)", "png: PNG"]);
+    expect(options(jpeg)).toEqual(["jpeg: JPEG (original format)", "heic: HEIC", "png: PNG"]);
     // Photos keep their format unless the user chooses another.
     expect(part<HTMLSelectElement>(heic, 'select[aria-label="Output format"]').value).toBe("heic");
     expect(part<HTMLSelectElement>(jpeg, 'select[aria-label="Output format"]').value).toBe("jpeg");
@@ -455,7 +455,7 @@ describe("opening files", () => {
     const failed = Array.from(document.querySelectorAll(".import-failed")).map((card) => card.textContent);
     expect(failed).toEqual([
       expect.stringMatching(/^truncated\.heicCould not open this photo: .+[^.]\.$/),
-      "fake.heicCould not open this photo: This file is not a JPEG or HEIC image.",
+      "fake.heicCould not open this photo: This file is not a JPEG, HEIC or PNG image.",
       expect.stringMatching(/^burst\.heicCould not open this photo: .*sequence.*\.$/i),
     ]);
     expect(status()).toBe("1 file(s) loaded");
@@ -465,17 +465,17 @@ describe("opening files", () => {
     const cards = await openFiles(
       heicFile("plain-gps.heic"),
       new File([ascii("notes")], "notes.txt", { type: "text/plain" }),
-      new File([new Uint8Array(8)], "picture.png", { type: "image/png" }),
+      new File([new Uint8Array(8)], "picture.gif", { type: "image/gif" }),
     );
 
     expect(cards).toHaveLength(1);
-    await waitFor(() => expect(status()).toBe("1 file(s) loaded Skipped 2 file(s) that are not JPEG or HEIC images."));
+    await waitFor(() => expect(status()).toBe("1 file(s) loaded Skipped 2 file(s) that are not JPEG, HEIC or PNG images."));
   });
 
   it("tells the user when nothing is a JPEG or HEIC", async () => {
     await openFiles(new File([ascii("notes")], "notes.txt", { type: "text/plain" }));
 
-    expect(window.alert).toHaveBeenCalledWith("Only JPEG and HEIC images are supported.");
+    expect(window.alert).toHaveBeenCalledWith("Only JPEG, HEIC and PNG images are supported.");
     expect(document.querySelectorAll(".file-editor")).toHaveLength(0);
   });
 

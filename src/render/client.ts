@@ -26,17 +26,17 @@ export type PreviewJobSlot = {
 
 let renderSequence = 0;
 
-function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number) {
+function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality?: number) {
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
       (blob) => {
         if (blob) {
           resolve(blob);
         } else {
-          reject(new Error("Unable to encode resized JPEG"));
+          reject(new Error(`Unable to encode resized ${type.slice(6).toUpperCase()}`));
         }
       },
-      "image/jpeg",
+      type,
       quality,
     );
   });
@@ -69,7 +69,8 @@ const mainThreadHost: RenderHost = {
     return canvas;
   },
   encodeJpeg: (canvas, quality) =>
-    canvasToJpegBlob(canvas as HTMLCanvasElement, quality),
+    canvasToBlob(canvas as HTMLCanvasElement, "image/jpeg", quality),
+  encodePng: (canvas) => canvasToBlob(canvas as HTMLCanvasElement, "image/png"),
   decodeWithoutBitmap: decodeWithImageElement,
 };
 
@@ -139,6 +140,17 @@ export async function renderJpeg(
 ): Promise<Blob> {
   const result = await renderImage(job, { kind: "jpeg", quality }, slot);
   if (result.kind !== "jpeg") {
+    throw new Error("Unexpected render result");
+  }
+  return result.blob;
+}
+
+export async function renderPng(
+  job: RenderJob,
+  slot?: PreviewJobSlot,
+): Promise<Blob> {
+  const result = await renderImage(job, { kind: "png" }, slot);
+  if (result.kind !== "png") {
     throw new Error("Unexpected render result");
   }
   return result.blob;

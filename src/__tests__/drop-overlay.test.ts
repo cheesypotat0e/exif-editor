@@ -59,7 +59,7 @@ describe("showing", () => {
   it("says what a drop will do", () => {
     fireEvent.dragEnter(el("other"), fileDrag());
     expect(overlayElement()!.textContent).toContain("Drop to add photos");
-    expect(overlayElement()!.textContent).toContain("JPEG or HEIC");
+    expect(overlayElement()!.textContent).toContain("JPEG, HEIC or PNG");
   });
 
   it("is a visual cue only, hidden from assistive technology", () => {

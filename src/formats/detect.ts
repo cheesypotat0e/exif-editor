@@ -1,3 +1,4 @@
+import { isPng } from "./png";
 import type { ImageFormatId } from "./types";
 
 /** Brands that identify the HEIF family. Whether the coded images are HEVC is decided by parseHeic. */
@@ -27,6 +28,9 @@ function fourcc(bytes: Uint8Array, offset: number) {
 export function detectImageFormat(bytes: Uint8Array): ImageFormatId | null {
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return "jpeg";
+  }
+  if (isPng(bytes)) {
+    return "png";
   }
   if (bytes.length >= 16 && fourcc(bytes, 4) === "ftyp") {
     const boxSize = (bytes[0] * 0x1000000 + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3]) >>> 0;

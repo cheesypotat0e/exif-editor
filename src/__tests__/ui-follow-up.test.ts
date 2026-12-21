@@ -113,7 +113,7 @@ describe("the intro", () => {
 
   it("still explains what the page does", () => {
     const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
-    expect(html).toContain("Edit EXIF date fields in a JPEG or HEIC photo, directly in your browser.");
+    expect(html).toContain("Edit EXIF date fields in a JPEG, HEIC or PNG photo, directly in your browser.");
     expect(html).toContain("GPSTimeStamp");
   });
 });
@@ -219,7 +219,7 @@ describe("dropping photos anywhere on the page", () => {
     );
     await settle();
 
-    expect(window.alert).toHaveBeenCalledWith("Only JPEG and HEIC images are supported.");
+    expect(window.alert).toHaveBeenCalledWith("Only JPEG, HEIC and PNG images are supported.");
     expect(cards()).toHaveLength(0);
   });
 
@@ -231,7 +231,7 @@ describe("dropping photos anywhere on the page", () => {
     await waitForImports();
 
     expect(cards()).toHaveLength(1);
-    await waitFor(() => expect(status()).toContain("Skipped 1 file(s) that are not JPEG or HEIC images."));
+    await waitFor(() => expect(status()).toContain("Skipped 1 file(s) that are not JPEG, HEIC or PNG images."));
   });
 
   it("leaves a drop of text alone", async () => {

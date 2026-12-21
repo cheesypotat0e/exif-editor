@@ -1,7 +1,7 @@
 {
   "name": "EXIF Date Editor",
   "short_name": "EXIF Editor",
-  "description": "Edit EXIF date fields in JPEG and HEIC photos directly in your browser — no uploads, fully offline-capable.",
+  "description": "Edit EXIF date fields in JPEG, HEIC and PNG photos directly in your browser — no uploads, fully offline-capable.",
   "start_url": "./index.html",
   "display": "standalone",
   "background_color": "#f7f7fb",

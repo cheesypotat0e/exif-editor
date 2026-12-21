@@ -9,6 +9,7 @@ const host: RenderHost = {
   createCanvas: (width, height) => new OffscreenCanvas(width, height),
   encodeJpeg: (canvas, quality) =>
     (canvas as OffscreenCanvas).convertToBlob({ type: "image/jpeg", quality }),
+  encodePng: (canvas) => (canvas as OffscreenCanvas).convertToBlob({ type: "image/png" }),
 };
 
 self.addEventListener("message", (event: MessageEvent<RenderRequest>) => {

@@ -44,7 +44,7 @@ export type RawTags = Record<string, unknown>;
  * ExifTool's own verdict on the file's structure (`Validate` is "OK" or a count
  * of warnings/errors) from in-memory bytes.
  */
-export async function readTags(bytes: Uint8Array, extension: ".heic" | ".jpg", tags: string[] = []): Promise<RawTags> {
+export async function readTags(bytes: Uint8Array, extension: ".heic" | ".jpg" | ".png", tags: string[] = []): Promise<RawTags> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "exif-editor-test-"));
   const file = path.join(directory, `file${extension}`);
   fs.writeFileSync(file, bytes);

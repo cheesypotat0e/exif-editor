@@ -8,6 +8,7 @@ import { createDownloadToasts } from "./downloadToast";
 import { installDropOverlay } from "./dropOverlay";
 import {
   exportHeicMetadataOnly,
+  exportPngMetadataOnly,
   exportReencoded,
   planExport,
   type ExportPlan,
@@ -28,6 +29,7 @@ import {
   makeIccSegments,
   MAX_CARRIER_TIFF,
 } from "./formats/metadata";
+import { getPngExifTiff, parsePng, type PngDocument } from "./formats/png";
 import { TAGS } from "./formats/tags";
 import { createLabelSpec } from "./render/label";
 import { renderJpeg } from "./render/client";
@@ -173,6 +175,14 @@ export type HeicState = {
   previewSource: Blob;
 };
 
+export type PngState = {
+  /** The file exactly as imported. Never modified; edits are written into a copy on export. */
+  bytes: Uint8Array;
+  doc: PngDocument;
+  /** Exif TIFF block right after import, to tell whether anything was edited. */
+  pristineTiff: Uint8Array | null;
+};
+
 export type LoadedFile = {
   id: string;
   filename: string;
@@ -182,7 +192,7 @@ export type LoadedFile = {
   /** Format the photo will be saved in; defaults to `format`. */
   outputFormat: ImageFormatId;
   /**
-   * JPEG: the file itself. HEIC: a JPEG-shaped carrier holding only the Exif block and
+   * JPEG: the file itself. HEIC and PNG: a JPEG-shaped carrier holding only the Exif block and
    * XMP packet, so the Exif editing code can work on both formats unchanged.
    */
   workingBuffer: ArrayBuffer;
@@ -190,6 +200,7 @@ export type LoadedFile = {
   /** EXIF orientation still to be applied to the stored pixels. Always 1 for HEIC (the decoder applies irot/imir). */
   orientation?: number;
   heic?: HeicState;
+  png?: PngState;
   parsedFields: EXIFField[];
   xmpMetadata?: XMPMetadata | null;
   xmpRemoved?: boolean;
@@ -1206,6 +1217,9 @@ function getFileRenderSource(file: LoadedFile) {
   if (file.heic) {
     return file.heic.previewSource;
   }
+  if (file.png) {
+    return new Blob([file.png.bytes as BlobPart], { type: IMAGE_FORMATS.png.mime });
+  }
   if (!file.jpegStructure) {
     file.jpegStructure = scanJpegStructure(file.workingBuffer);
   }
@@ -1220,6 +1234,16 @@ function createExportSource(file: LoadedFile): ExportSource {
       doc: file.heic.doc,
       carrier: file.workingBuffer,
       pristineTiff: file.heic.pristineTiff,
+    };
+  }
+  if (file.png) {
+    return {
+      format: "png",
+      bytes: file.png.bytes,
+      doc: file.png.doc,
+      carrier: file.workingBuffer,
+      pristineTiff: file.png.pristineTiff,
+      orientation: file.orientation ?? 1,
     };
   }
   if (!file.jpegStructure) {
@@ -1244,13 +1268,14 @@ function getExportPlan(file: LoadedFile): ExportPlan {
     changesPixels: hasOverlay || dimensionsChanged(file.dimensions, size),
     size,
     heic: file.heic?.doc.image,
+    png: file.png?.doc.image,
     jpegUnsupported:
       file.format === "jpeg" && file.outputFormat !== "jpeg"
         ? describeUnsupportedJpegData(file.workingBuffer)
         : undefined,
     xmpBytes:
-      file.heic?.doc.xmp && !file.xmpRemoved
-        ? file.heic.doc.xmp.packet.length
+      (file.heic ?? file.png)?.doc.xmp && !file.xmpRemoved
+        ? (file.heic ?? file.png)!.doc.xmp!.packet.length
         : undefined,
   });
 }
@@ -1315,6 +1340,12 @@ export async function getEditedBlob(file: LoadedFile) {
     return new Blob(
       [exportHeicMetadataOnly(source, !!file.xmpRemoved) as BlobPart],
       { type: IMAGE_FORMATS.heic.mime },
+    );
+  }
+  if (source.format === "png" && file.outputFormat === "png" && plan.mode === "metadata") {
+    return new Blob(
+      [exportPngMetadataOnly(source, !!file.xmpRemoved) as BlobPart],
+      { type: IMAGE_FORMATS.png.mime },
     );
   }
   return exportReencoded({
@@ -2232,19 +2263,68 @@ async function importHeic(file: File, buffer: ArrayBuffer): Promise<LoadedFile> 
   return loadedFile;
 }
 
+async function importPng(file: File, buffer: ArrayBuffer): Promise<LoadedFile> {
+  const bytes = new Uint8Array(buffer);
+  // Throws an ImageFormatError for anything that cannot be handled safely.
+  const doc = parsePng(bytes);
+  const tiff = await getPngExifTiff(doc);
+  if (tiff && tiff.length > MAX_CARRIER_TIFF) {
+    throw new ImageFormatError(
+      "unsupported-metadata",
+      "The Exif metadata is too large to edit safely",
+    );
+  }
+  const carrier = createMetadataCarrier({ tiff, xmp: doc.xmp?.packet });
+  const orientation = parseExifOrientation(carrier.buffer);
+  const dimensions = getDisplayDimensions(
+    { width: doc.image.width, height: doc.image.height },
+    orientation,
+  );
+  const thumbnailUrl = await createThumbnailUrl(
+    new Blob([bytes as BlobPart], { type: IMAGE_FORMATS.png.mime }),
+    dimensions,
+    orientation,
+  );
+
+  const loadedFile: LoadedFile = {
+    id: crypto.randomUUID(),
+    filename: file.name,
+    originalFilename: file.name,
+    format: "png",
+    outputFormat: "png",
+    workingBuffer: carrier.buffer,
+    dimensions,
+    orientation,
+    png: { bytes, doc, pristineTiff: null },
+    parsedFields: readImportedFields(carrier.buffer, file),
+    xmpMetadata: parseXmpMetadata(carrier.buffer),
+    xmpRemoved: false,
+    jpegStructure: scanJpegStructure(carrier.buffer),
+    previewUrl: URL.createObjectURL(file),
+    thumbnailUrl,
+  };
+  expandSoftwareFieldCapacity(loadedFile);
+  // Compared against at export time to tell whether the user changed any Exif.
+  loadedFile.png!.pristineTiff = getExifTiff(loadedFile.workingBuffer);
+  return loadedFile;
+}
+
 export async function processImportedFile(file: File): Promise<LoadedFile> {
   const buffer = await file.arrayBuffer();
   const format = detectImageFormat(new Uint8Array(buffer));
   if (!format) {
     throw new ImageFormatError(
       "not-an-image",
-      "This file is not a JPEG or HEIC image",
+      "This file is not a JPEG, HEIC or PNG image",
     );
   }
-  return format === "heic" ? importHeic(file, buffer) : importJpeg(file, buffer);
+  if (format === "heic") {
+    return importHeic(file, buffer);
+  }
+  return format === "png" ? importPng(file, buffer) : importJpeg(file, buffer);
 }
 
-const SUPPORTED_FILE_PATTERN = /\.(jpe?g|heic|heif)$/i;
+const SUPPORTED_FILE_PATTERN = /\.(jpe?g|heic|heif|png)$/i;
 
 function isSupportedImageFile(file: File) {
   return (
@@ -2263,7 +2343,7 @@ async function handleFileList(list: FileList | null) {
 
   const files = Array.from(list).filter(isSupportedImageFile);
   if (!files.length) {
-    alert("Only JPEG and HEIC images are supported.");
+    alert("Only JPEG, HEIC and PNG images are supported.");
     return;
   }
   const skipped = list.length - files.length;
@@ -2297,7 +2377,7 @@ async function handleFileList(list: FileList | null) {
   });
 
   if (skipped > 0) {
-    status.textContent = `${status.textContent} Skipped ${skipped} file(s) that are not JPEG or HEIC images.`;
+    status.textContent = `${status.textContent} Skipped ${skipped} file(s) that are not JPEG, HEIC or PNG images.`;
   }
 
   if (fileInput) {
@@ -5552,11 +5632,11 @@ export function applyFormToWorkingBuffer(file: LoadedFile) {
   let dv = new DataView(file.workingBuffer);
   let littleEndian = getExifLittleEndian(dv);
   const photoTimezoneOffset = getPreferredPhotoOffset(parsedFields);
-  // Whenever HEIC is involved (opened as one, or saved as one) write just the fields
+  // Whenever HEIC or PNG is involved (opened as one, or saved as one) write just the fields
   // the user changed, so a conversion carries the metadata exactly; JPEG to JPEG
   // keeps writing the whole form as it always has. The GPS date and time are derived
   // from each other, so they are written together.
-  const skipUnchanged = file.format === "heic" || file.outputFormat === "heic";
+  const skipUnchanged = file.format !== "jpeg" || file.outputFormat !== "jpeg";
   const gpsTimeChanged =
     skipUnchanged &&
     Array.from(inputs).some(

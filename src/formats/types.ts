@@ -1,4 +1,4 @@
-export type ImageFormatId = "jpeg" | "heic";
+export type ImageFormatId = "jpeg" | "heic" | "png";
 
 export type ImageDimensions = {
   width: number;
@@ -39,6 +39,14 @@ export const IMAGE_FORMATS: Record<ImageFormatId, ImageFormatInfo> = {
     extension: ".heic",
     importExtensions: [".heic", ".heif"],
     importMimeTypes: ["image/heic", "image/heif"],
+  },
+  png: {
+    id: "png",
+    label: "PNG",
+    mime: "image/png",
+    extension: ".png",
+    importExtensions: [".png"],
+    importMimeTypes: ["image/png"],
   },
 };
 

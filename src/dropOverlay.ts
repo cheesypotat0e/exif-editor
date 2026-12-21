@@ -58,7 +58,7 @@ function createOverlayElement(doc: Document) {
   title.className = "drop-overlay-title";
   title.textContent = "Drop to add photos";
   hint.className = "drop-overlay-hint";
-  hint.textContent = "JPEG or HEIC. New photos are added to the end of the list.";
+  hint.textContent = "JPEG, HEIC or PNG. New photos are added to the end of the list.";
 
   frame.append(icon, title, hint);
   overlay.appendChild(frame);

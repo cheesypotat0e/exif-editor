@@ -47,10 +47,11 @@ export type RenderJob = {
 
 export type RenderOutput =
   | { kind: "jpeg"; quality: number }
+  | { kind: "png" }
   | { kind: "pixels" };
 
 export type RenderResult =
-  | { kind: "jpeg"; blob: Blob }
+  | { kind: "jpeg" | "png"; blob: Blob }
   | { kind: "pixels"; pixels: PixelBuffer };
 
 export type RenderRequest = { id: number; job: RenderJob; output: RenderOutput };
@@ -72,6 +73,7 @@ export type DecodedImage = {
 export interface RenderHost {
   createCanvas(width: number, height: number): CanvasLike;
   encodeJpeg(canvas: CanvasLike, quality: number): Promise<Blob>;
+  encodePng(canvas: CanvasLike): Promise<Blob>;
   /** Only needed on hosts that can lack createImageBitmap (old main-thread browsers). */
   decodeWithoutBitmap?(blob: Blob): Promise<DecodedImage>;
 }
@@ -182,6 +184,9 @@ export async function runRenderJob(
       kind: "pixels",
       pixels: { width: size.width, height: size.height, data: imageData.data },
     };
+  }
+  if (output.kind === "png") {
+    return { kind: "png", blob: await host.encodePng(canvas) };
   }
   return { kind: "jpeg", blob: await host.encodeJpeg(canvas, output.quality) };
 }

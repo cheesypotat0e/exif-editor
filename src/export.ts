@@ -1,7 +1,7 @@
 /*
  * Everything that happens when a photo is saved in a way that is not a plain
- * JPEG->JPEG save: metadata-only HEIC edits, HEIC re-encodes and conversions in
- * both directions. Independent of the DOM so it can be tested in Node.
+ * JPEG->JPEG save: metadata-only HEIC/PNG edits, re-encodes and conversions
+ * between JPEG, HEIC and PNG. Independent of the DOM so it can be tested in Node.
  *
  *   planExport    - decides what an export would do and what it cannot do safely
  *   exportImage   - performs it
@@ -21,6 +21,14 @@ import {
   type HeicDocument,
   type HeicImageInfo,
 } from "./formats/heic";
+import {
+  editPngMetadata,
+  getPngIccProfile,
+  makeIccpData,
+  parsePng,
+  type PngDocument,
+  type PngImageInfo,
+} from "./formats/png";
 import {
   createJpegRenderSource,
   insertJpegMetadataSegments,
@@ -45,7 +53,7 @@ import {
   type JpegStructure,
 } from "./formats/types";
 import type { TimestampLabelSpec } from "./render/label";
-import { renderJpeg, renderPixels } from "./render/client";
+import { renderJpeg, renderPixels, renderPng } from "./render/client";
 import type { RenderJob } from "./render/pipeline";
 
 export type JpegExportSource = {
@@ -67,11 +75,24 @@ export type HeicExportSource = {
   pristineTiff: Uint8Array | null;
 };
 
-export type ExportSource = JpegExportSource | HeicExportSource;
+export type PngExportSource = {
+  format: "png";
+  /** The file exactly as it was imported. Never modified. */
+  bytes: Uint8Array;
+  doc: PngDocument;
+  /** JPEG-shaped carrier holding the (edited) Exif block and XMP packet. */
+  carrier: ArrayBuffer;
+  /** Exif TIFF block as it was right after import, to tell whether anything was edited. */
+  pristineTiff: Uint8Array | null;
+  /** EXIF orientation of the stored pixels (applied while rendering). */
+  orientation: number;
+};
+
+export type ExportSource = JpegExportSource | HeicExportSource | PngExportSource;
 
 export type ExportPlan = {
   /**
-   * "metadata": the file is rewritten without touching image data (HEIC only here).
+   * "metadata": the file is rewritten without touching image data (HEIC and PNG only here).
    * "reencode": pixels are decoded and encoded again.
    */
   mode: "metadata" | "reencode";
@@ -91,6 +112,7 @@ export type PlanInput = {
   /** Requested output size. */
   size: ImageDimensions;
   heic?: HeicImageInfo;
+  png?: PngImageInfo;
   /** Unsupported content found in a JPEG source (see describeUnsupportedJpegData). */
   jpegUnsupported?: string[];
   /** Size of the XMP packet that would be written, if any. */
@@ -116,7 +138,7 @@ export function planExport(input: PlanInput): ExportPlan {
   const plan: ExportPlan = { mode: "metadata", blockers: [], dropped: [], notes: [] };
   const reencode = input.source !== input.output || input.changesPixels;
   if (!reencode) {
-    if (input.source === "heic") {
+    if (input.source !== "jpeg") {
       plan.notes.push("Only the metadata is rewritten; the image data is copied unchanged.");
     }
     return plan;
@@ -147,6 +169,21 @@ export function planExport(input: PlanInput): ExportPlan {
       plan.notes.push("The crop stored in the HEIC is applied to the pixels.");
     }
   }
+  if (input.source === "png" && input.png) {
+    const image = input.png;
+    if (image.animated) {
+      plan.blockers.push("The PNG is animated; re-encoding would keep only its first frame");
+    }
+    if (image.bitDepth > 8) {
+      plan.blockers.push(`The image is ${image.bitDepth}-bit; re-encoding would reduce it to 8-bit and lose its extra range`);
+    }
+    if (image.hasAlpha && input.output !== "png") {
+      plan.blockers.push(
+        `The image has transparency, which ${IMAGE_FORMATS[input.output].label} cannot keep; save it as PNG instead`,
+      );
+    }
+    plan.dropped.push(...image.droppedOnReencode);
+  }
   if (input.source === "jpeg" && input.jpegUnsupported && input.source !== input.output) {
     plan.dropped.push(...input.jpegUnsupported);
   }
@@ -172,6 +209,7 @@ export type ExportDeps = {
   codec: HeicCodec;
   renderJpeg: typeof renderJpeg;
   renderPixels: typeof renderPixels;
+  renderPng: typeof renderPng;
 };
 
 export type ExportInput = {
@@ -195,21 +233,39 @@ function bytesEqual(a: Uint8Array, b: Uint8Array) {
   return true;
 }
 
-/** HEIC -> HEIC without touching image data. */
-export function exportHeicMetadataOnly(source: HeicExportSource, xmpRemoved: boolean): Uint8Array {
+/** The edited Exif TIFF block of a carrier, or null when it is unchanged since import. */
+function getChangedTiff(source: HeicExportSource | PngExportSource) {
   const tiff = getExifTiff(source.carrier);
   if (!tiff && source.doc.exif) {
     throw new ImageFormatError("unsupported-metadata", "The Exif block is missing from the editor state");
   }
-  const exifChanged = !!tiff && !(source.pristineTiff && bytesEqual(tiff, source.pristineTiff));
+  return tiff && !(source.pristineTiff && bytesEqual(tiff, source.pristineTiff)) ? tiff : null;
+}
+
+/** HEIC -> HEIC without touching image data. */
+export function exportHeicMetadataOnly(source: HeicExportSource, xmpRemoved: boolean): Uint8Array {
+  const tiff = getChangedTiff(source);
   const removeXmp = xmpRemoved && !!source.doc.xmp;
-  if (!exifChanged && !removeXmp) {
+  if (!tiff && !removeXmp) {
     // Nothing to write: hand back the original bytes.
     return source.bytes;
   }
   return editHeicMetadata(source.doc, {
-    exifTiff: exifChanged ? tiff! : undefined,
+    exifTiff: tiff ?? undefined,
     removeXmp,
+  });
+}
+
+/** PNG -> PNG without touching image data. */
+export function exportPngMetadataOnly(source: PngExportSource, xmpRemoved: boolean): Uint8Array {
+  const tiff = getChangedTiff(source);
+  const removeXmp = xmpRemoved && !!source.doc.xmp;
+  if (!tiff && !removeXmp) {
+    return source.bytes;
+  }
+  return editPngMetadata(source.doc, {
+    exifTiff: tiff ?? undefined,
+    xmp: removeXmp ? null : undefined,
   });
 }
 
@@ -223,12 +279,19 @@ type Gathered = {
   icc: Uint8Array | null;
 };
 
-function gatherMetadata(source: ExportSource, xmpRemoved: boolean): Gathered {
+async function gatherMetadata(source: ExportSource, xmpRemoved: boolean): Promise<Gathered> {
   if (source.format === "jpeg") {
     return {
       tiff: getExifTiff(source.buffer),
       xmp: xmpRemoved ? null : getXmpPacket(source.buffer),
       icc: getJpegIccProfile(source.buffer),
+    };
+  }
+  if (source.format === "png") {
+    return {
+      tiff: getExifTiff(source.carrier),
+      xmp: xmpRemoved || !source.doc.xmp ? null : source.doc.xmp.packet,
+      icc: await getPngIccProfile(source.doc),
     };
   }
   const colour = source.doc.image.colour;
@@ -257,6 +320,16 @@ async function renderJob(
       colorConversion: icc ? "none" : "default",
     };
   }
+  if (source.format === "png") {
+    return {
+      source: { kind: "encoded", blob: new Blob([source.bytes as BlobPart], { type: IMAGE_FORMATS.png.mime }) },
+      width: size.width,
+      height: size.height,
+      orientation: source.orientation,
+      label,
+      colorConversion: icc ? "none" : "default",
+    };
+  }
   return {
     source: { kind: "pixels", pixels: await codec.decode(source.bytes) },
     width: size.width,
@@ -265,10 +338,10 @@ async function renderJob(
   };
 }
 
-/** Everything that decodes and encodes pixels: HEIC re-encode and both conversions. */
+/** Everything that decodes and encodes pixels: HEIC/PNG re-encodes and all conversions. */
 async function reencode(input: ExportInput, deps: ExportDeps): Promise<Blob> {
   const { source, output, size, label, xmpRemoved } = input;
-  const metadata = gatherMetadata(source, xmpRemoved);
+  const metadata = await gatherMetadata(source, xmpRemoved);
   const tiff = metadata.tiff ? normalizeExifTiff(metadata.tiff, size) : null;
   const xmp = metadata.xmp ? resetXmpOrientation(metadata.xmp) : null;
   const job = await renderJob(source, size, label, metadata.icc, deps.codec);
@@ -289,6 +362,16 @@ async function reencode(input: ExportInput, deps: ExportDeps): Promise<Blob> {
     return new Blob([insertJpegMetadataSegments(await rendered.arrayBuffer(), segments)], {
       type: IMAGE_FORMATS.jpeg.mime,
     });
+  }
+
+  if (output === "png") {
+    const rendered = parsePng(new Uint8Array(await (await deps.renderPng(job)).arrayBuffer()));
+    const bytes = editPngMetadata(rendered, {
+      exifTiff: tiff,
+      xmp,
+      iccp: metadata.icc ? await makeIccpData(metadata.icc) : undefined,
+    });
+    return new Blob([bytes as BlobPart], { type: IMAGE_FORMATS.png.mime });
   }
 
   const pixels = await deps.renderPixels(job);
@@ -344,6 +427,7 @@ export async function exportReencoded(
     changesPixels: true,
     size: input.size,
     heic: source.format === "heic" ? source.doc.image : undefined,
+    png: source.format === "png" ? source.doc.image : undefined,
     jpegUnsupported: source.format === "jpeg" ? describeUnsupportedJpegData(source.buffer) : undefined,
   });
   if (plan.blockers.length) {
@@ -353,5 +437,6 @@ export async function exportReencoded(
     codec: deps.codec ?? getHeicCodec(),
     renderJpeg: deps.renderJpeg ?? renderJpeg,
     renderPixels: deps.renderPixels ?? renderPixels,
+    renderPng: deps.renderPng ?? renderPng,
   });
 }

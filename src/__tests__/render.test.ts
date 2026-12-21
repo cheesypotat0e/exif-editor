@@ -325,6 +325,7 @@ function createHost(options: { hasContext?: boolean; encode?: RenderHost["encode
     encodeJpeg: jest.fn(
       options.encode ?? (async (_canvas: unknown, quality: number) => new Blob([`jpeg at ${quality}`], { type: "image/jpeg" })),
     ),
+    encodePng: jest.fn(async () => new Blob(["png"], { type: "image/png" })),
   };
   return { host: host as unknown as RenderHost & typeof host, canvases };
 }
@@ -435,6 +436,17 @@ describe("runRenderJob", () => {
     expect(host.encodeJpeg).toHaveBeenCalledWith(expect.anything(), 0.8);
     expect(result.kind).toBe("jpeg");
     expect(await (result as { blob: Blob }).blob.text()).toBe("jpeg at 0.8");
+  });
+
+  it("can encode the canvas as PNG instead", async () => {
+    const { host } = createHost();
+
+    const result = await runRenderJob({ source: jpegSource(), width: 20, height: 10 }, { kind: "png" }, host);
+
+    expect(host.encodeJpeg).not.toHaveBeenCalled();
+    expect(host.encodePng).toHaveBeenCalledTimes(1);
+    expect(result.kind).toBe("png");
+    expect(await (result as { blob: Blob }).blob.text()).toBe("png");
   });
 
   it("can instead hand back the pixels, without encoding", async () => {
