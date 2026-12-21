@@ -1442,6 +1442,7 @@ button[aria-disabled="true"] {
 
   .meta {
     flex-direction: column;
+    align-items: stretch;
   }
 
   .preview-panel {
