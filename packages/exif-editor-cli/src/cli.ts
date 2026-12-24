@@ -9,7 +9,7 @@ Options:
   -g, --gps <lat,lon>           Decimal-degree GPS coordinates
   -l, --label <text|file.txt>   1–4 label lines; newlines are preserved
       --label-file <file.txt>   Read the 1–4 label lines from a text file
-      --sanitize                Remove XMP, sync timestamps, and set Software to latest iOS beta
+      --sanitize                Remove XMP, IPTC and Photoshop tags, sync timestamps, and set Software to latest iOS beta
       --remove-xmp              Remove the complete XMP metadata packet
       --software <name>         Set EXIF Software; accepts latest-ios-beta
       --file-date <match|ISO>   Set output file mtime (match = EXIF capture time)

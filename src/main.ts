@@ -29,6 +29,7 @@ import {
   makeIccSegments,
   MAX_CARRIER_TIFF,
 } from "./formats/metadata";
+import { createPhotoshopEditor } from "./photoshopPanel";
 import { getPngExifTiff, parsePng, type PngDocument } from "./formats/png";
 import { TAGS } from "./formats/tags";
 import { createLabelSpec } from "./render/label";
@@ -48,6 +49,7 @@ import {
   type JpegStructure,
 } from "./formats/types";
 import {
+  createJpegBlobWithoutSegments,
   createJpegBlobWithoutXmp,
   createJpegRenderSource,
   getJpegMetadataSegments,
@@ -204,7 +206,9 @@ export type LoadedFile = {
   parsedFields: EXIFField[];
   xmpMetadata?: XMPMetadata | null;
   xmpRemoved?: boolean;
+  sanitized?: boolean;
   jpegStructure?: JpegStructure;
+  photoshop?: ReturnType<typeof createPhotoshopEditor>;
   previewUrl: string;
   thumbnailUrl?: string;
   previewStateKey?: string;
@@ -950,15 +954,6 @@ function getDownloadFilename(file: LoadedFile) {
   return withFormatExtension(sanitizeFilename(file.filename, file.originalFilename), file.outputFormat);
 }
 
-function getFileMetadataSegments(file: LoadedFile) {
-  if (!file.jpegStructure) {
-    file.jpegStructure = scanJpegStructure(file.workingBuffer);
-  }
-  return getJpegMetadataSegments(file.workingBuffer, file.jpegStructure, {
-    removeXmp: file.xmpRemoved,
-  });
-}
-
 function getRequestedDimensions(file: LoadedFile): ImageDimensions {
   const width = Number(file.elements?.dimensionWidthInput.value);
   const height = Number(file.elements?.dimensionHeightInput.value);
@@ -1295,18 +1290,18 @@ export async function getEditedBlob(file: LoadedFile) {
       : undefined;
 
   if (file.format === "jpeg" && file.outputFormat === "jpeg") {
+    // APP13 can grow or shrink. Keep the working JPEG and its absolute
+    // Exif offsets stable, and rescan only the edited export copy.
+    const buffer = file.photoshop?.write(file.workingBuffer) ?? file.workingBuffer;
+    const structure = buffer === file.workingBuffer && file.jpegStructure
+      ? file.jpegStructure : scanJpegStructure(buffer);
+    const omitted = file.sanitized ? structure.sanitizeRanges : file.xmpRemoved ? structure.xmpRanges : [];
     if (!hasOverlay && !hasResize) {
-      return file.xmpRemoved
-        ? createJpegBlobWithoutXmp(
-            file.workingBuffer,
-            file.jpegStructure?.xmpRanges,
-          )
-        : new Blob([file.workingBuffer], { type: IMAGE_FORMATS.jpeg.mime });
+      return createJpegBlobWithoutSegments(buffer, omitted);
     }
 
-    const metadataSegments = getFileMetadataSegments(file).map((segment) =>
-      normalizeRenderedExifSegment(segment, requestedDimensions),
-    );
+    const metadataSegments = getJpegMetadataSegments(buffer, structure, omitted)
+      .map((segment) => normalizeRenderedExifSegment(segment, requestedDimensions));
     const renderedBlob = await renderJpeg(
       {
         source: { kind: "encoded", blob: getFileRenderSource(file) },
@@ -4027,6 +4022,7 @@ export function renderFields(file: LoadedFile, form: HTMLFormElement) {
   updateSyncButtonVisibility(file);
 
   if (!file.parsedFields.length) {
+    form.append(...(file.photoshop?.dates ?? []));
     return;
   }
 
@@ -4035,11 +4031,11 @@ export function renderFields(file: LoadedFile, form: HTMLFormElement) {
     DateTimeOriginal: 1,
     CreateDate: 2,
     GPSDateTime: 3,
-    GPSLatitude: 4,
-    GPSLongitude: 5,
-    GPSAltitude: 6,
-    GPSDateStamp: 7,
-    GPSTimeStamp: 8,
+    GPSDateStamp: 4,
+    GPSTimeStamp: 5,
+    GPSLatitude: 6,
+    GPSLongitude: 7,
+    GPSAltitude: 8,
     Software: 9,
   };
 
@@ -4087,7 +4083,10 @@ export function renderFields(file: LoadedFile, form: HTMLFormElement) {
     return null;
   }
 
-  fieldEntries.forEach(({ field: f, idx }) => {
+  const dateRows = file.photoshop?.dates ?? [];
+  const nonDateIndex = fieldEntries.findIndex(({ field }) => !["datetime", "date", "time"].includes(field.type));
+  fieldEntries.forEach(({ field: f, idx }, position) => {
+    if (position === nonDateIndex) form.append(...dateRows);
     const row = document.createElement("div");
 
     row.className = "row";
@@ -4471,14 +4470,14 @@ export function renderFields(file: LoadedFile, form: HTMLFormElement) {
     }
   });
 
+  if (nonDateIndex === -1) form.append(...dateRows);
   markFormInputsApplied(form);
   setupGpsEditor(file);
 }
 
 /**
  * Remembers what each input held when it was last written to (or read from)
- * the Exif buffer. Saves that involve HEIC use it to leave alone every field the
- * user did not change, so that they never round coordinates or altitude on their own.
+ * the Exif buffer, so editing other fields never rounds coordinates or altitude.
  */
 function markFormInputsApplied(form: HTMLFormElement) {
   form
@@ -4513,7 +4512,7 @@ function updateSyncButtonVisibility(file: LoadedFile) {
   syncButton.hidden = false;
 }
 
-async function syncDateTimeFieldsToOriginal(file: LoadedFile) {
+function syncDateTimeFieldsToOriginal(file: LoadedFile) {
   if (!file.elements) {
     return;
   }
@@ -4523,7 +4522,10 @@ async function syncDateTimeFieldsToOriginal(file: LoadedFile) {
     return;
   }
 
-  const sourceValue = toInputDateTime(sourceField.value);
+  const sourceInput = file.elements.form.querySelector<HTMLInputElement>(
+    `[data-field-input="true"][data-idx="${file.parsedFields.indexOf(sourceField)}"]`,
+  );
+  const sourceValue = sourceInput?.value || toInputDateTime(sourceField.value);
   if (!sourceValue) {
     return;
   }
@@ -4584,41 +4586,22 @@ async function syncDateTimeFieldsToOriginal(file: LoadedFile) {
     }
   });
 
-  // Sync GPS DateTime to UTC equivalent of capture time
-  const gpsField = file.parsedFields.find(
-    (f) => f.name === "GPSDateTime" && f.ifd === "GPS",
-  );
-  if (gpsField && sourceField._timezoneOffset) {
-    const match = (sourceField.value as string).match(
-      /(\d{4}):(\d{2}):(\d{2})\s+(\d{2}):(\d{2}):(\d{2})/,
-    );
-    if (match) {
-      const [_, y, mo, d, h, mi, s] = match;
-      const utcParts = getGpsUtcPartsFromLocalInput(
-        parseInt(y),
-        parseInt(mo),
-        parseInt(d),
-        parseInt(h),
-        parseInt(mi),
-        parseInt(s),
-        sourceField._timezoneOffset,
-      );
-      const localGpsDateTime = getGpsLocalDateTimeFromUtc(
-        `${utcParts.year}:${String(utcParts.month).padStart(2, "0")}:${String(utcParts.day).padStart(2, "0")}`,
-        [utcParts.hours, utcParts.minutes, utcParts.seconds],
-        sourceField._timezoneOffset,
-      );
-      if (localGpsDateTime) {
-        gpsField.value = `${localGpsDateTime.date.year}:${localGpsDateTime.date.month}:${localGpsDateTime.date.day} ${localGpsDateTime.time.hours}:${localGpsDateTime.time.minutes}:${localGpsDateTime.time.seconds}`;
-      }
-    }
-  }
+  // The form writer converts the local GPS input to UTC. Update the input
+  // itself so its previous value cannot overwrite the synchronized time.
+  const gpsIndex = file.parsedFields.findIndex((f) => f.name === "GPSDateTime" && f.ifd === "GPS");
+  const gpsInput = file.elements.form.querySelector<HTMLInputElement>(`[data-field-input="true"][data-idx="${gpsIndex}"]`);
+  if (gpsInput && sourceField._timezoneOffset) gpsInput.value = sourceValue;
+}
+
+function sanitizeFile(file: LoadedFile) {
+  if (!file.elements) return;
+  syncDateTimeFieldsToOriginal(file);
 
   // Replace photo-editor Software with authentic value
   const softwareFieldIdx = file.parsedFields.findIndex(
     (f) => f.name === "Software" && f.type === "text",
   );
-    if (softwareFieldIdx >= 0) {
+  if (softwareFieldIdx >= 0) {
     const softwareField = file.parsedFields[softwareFieldIdx];
     if (typeof softwareField.value === "string") {
       if (
@@ -4666,20 +4649,33 @@ async function syncDateTimeFieldsToOriginal(file: LoadedFile) {
     }
   }
 
-  // Clear XMP metadata
-  if (file.xmpMetadata) {
-    file.xmpRemoved = true;
-    file.xmpMetadata = null;
-  }
+  // Discard pending APP13 edits even when they are invalid. Keep the JPEG
+  // offsets stable until export so subsequent EXIF edits still address the
+  // original fields. Removal does not depend on successfully decoding tags.
+  file.sanitized = true;
+  file.xmpRemoved = true;
+  file.xmpMetadata = null;
+  file.photoshop?.panels.forEach((panel) => panel.remove());
+  file.photoshop = undefined;
 
   applyFormToWorkingBuffer(file);
   renderFields(file, file.elements.form);
-  if (file.elements) {
-    renderXmpPanel(file, file.elements.xmpPanel);
-    file.elements.clearXmpButton.hidden = true;
-  }
-  updateSyncButtonVisibility(file);
+  renderXmpPanel(file, file.elements.xmpPanel);
+  file.elements.clearXmpButton.hidden = true;
   status.textContent = `Sanitized ${getDownloadFilename(file)}.`;
+}
+
+function createMetadataRow(label: string, value: string) {
+  const row = document.createElement("div");
+  row.className = "metadata-row";
+  const labelEl = document.createElement("div");
+  labelEl.className = "metadata-label";
+  labelEl.textContent = label;
+  const valueEl = document.createElement("div");
+  valueEl.className = "metadata-value";
+  valueEl.textContent = value;
+  row.append(labelEl, valueEl);
+  return row;
 }
 
 function renderXmpPanel(file: LoadedFile, panel: HTMLDivElement) {
@@ -4722,17 +4718,7 @@ function renderXmpPanel(file: LoadedFile, panel: HTMLDivElement) {
       return;
     }
 
-    const row = document.createElement("div");
-    row.className = "metadata-row";
-    const labelEl = document.createElement("div");
-    labelEl.className = "metadata-label";
-    labelEl.textContent = label;
-    const valueEl = document.createElement("div");
-    valueEl.className = "metadata-value";
-    valueEl.textContent = value;
-    row.appendChild(labelEl);
-    row.appendChild(valueEl);
-    panel.appendChild(row);
+    panel.appendChild(createMetadataRow(label, value));
   });
 
   if (metadata.history.length) {
@@ -5122,6 +5108,9 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
   syncButton.type = "button";
   syncButton.className = "warning";
   syncButton.textContent = "Sanitize";
+  if (file.format === "jpeg") {
+    syncButton.title = "Remove XMP, IPTC and Photoshop tags and sync timestamps. GPS coordinates are kept.";
+  }
   syncButton.hidden = false;
   clearXmpButton.type = "button";
   clearXmpButton.className = "warning";
@@ -5349,7 +5338,7 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
     }
   });
   syncButton.addEventListener("click", () => {
-    void syncDateTimeFieldsToOriginal(file);
+    sanitizeFile(file);
   });
   clearXmpButton.addEventListener("click", () => clearXmpMetadata(file));
   gpsSearchButton.addEventListener("click", () => {
@@ -5499,6 +5488,16 @@ function appendFileEditor(file: LoadedFile, placeholder?: HTMLElement) {
   gpsEditorEl.appendChild(gpsSearchStatus);
   gpsEditorEl.appendChild(gpsHintEl);
   editorPanel.appendChild(form);
+  if (file.format === "jpeg") {
+    file.photoshop = createPhotoshopEditor(file.workingBuffer, {
+      copy: copyTextToClipboard,
+      paste: async (offset) => {
+        const value = parseClipboardDateTime(await readTextFromClipboard(), offset);
+        return value ? formatPickerDateTimeValue(value) : null;
+      },
+    });
+    editorPanel.append(...file.photoshop.panels);
+  }
   editorPanel.appendChild(gpsEditorEl);
   editorPanel.appendChild(devicePanel);
   editorPanel.appendChild(timestampPanel);
@@ -5632,18 +5631,13 @@ export function applyFormToWorkingBuffer(file: LoadedFile) {
   let dv = new DataView(file.workingBuffer);
   let littleEndian = getExifLittleEndian(dv);
   const photoTimezoneOffset = getPreferredPhotoOffset(parsedFields);
-  // Whenever HEIC or PNG is involved (opened as one, or saved as one) write just the fields
-  // the user changed, so a conversion carries the metadata exactly; JPEG to JPEG
-  // keeps writing the whole form as it always has. The GPS date and time are derived
-  // from each other, so they are written together.
-  const skipUnchanged = file.format !== "jpeg" || file.outputFormat !== "jpeg";
-  const gpsTimeChanged =
-    skipUnchanged &&
-    Array.from(inputs).some(
-      (inp) =>
-        GPS_TIME_FIELDS.has(parsedFields[Number(inp.dataset.idx)]?.name) &&
-        inp.dataset.applied !== inp.value,
-    );
+  // Editing another tag (including APP13) must not round untouched Exif
+  // coordinates or timestamps. GPS date and time are written together.
+  const gpsTimeChanged = Array.from(inputs).some(
+    (inp) =>
+      GPS_TIME_FIELDS.has(parsedFields[Number(inp.dataset.idx)]?.name) &&
+      inp.dataset.applied !== inp.value,
+  );
 
   inputs.forEach((inp: HTMLInputElement) => {
     const idx = Number(inp.dataset.idx);
@@ -5652,10 +5646,7 @@ export function applyFormToWorkingBuffer(file: LoadedFile) {
     if (field._fromFileSystem) {
       return;
     }
-    if (
-      skipUnchanged &&
-      (GPS_TIME_FIELDS.has(field.name) ? !gpsTimeChanged : inp.dataset.applied === inp.value)
-    ) {
+    if (GPS_TIME_FIELDS.has(field.name) ? !gpsTimeChanged : inp.dataset.applied === inp.value) {
       return;
     }
 

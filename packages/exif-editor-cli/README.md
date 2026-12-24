@@ -42,7 +42,7 @@ exif-editor [options] <jpeg...|directory>
 | `-l`, `--label` | `<text\|file.txt>` | Burn in the photo timestamp followed by 1–4 non-empty label lines. An existing `.txt` path is read automatically. |
 | `--label-file` | `<file.txt>` | Explicitly read the 1–4 label lines from a UTF-8 text file. |
 | `-n`, `--name` | `<name\|IMG_0001>` | Rename one output, or set the starting iOS-style name for a group. |
-| `--sanitize` | — | Remove the complete XMP packet, sync EXIF timestamps (`ModifyDate`, `CreateDate`, `DateTimeOriginal`), and set EXIF `Software` to the latest iOS beta version. |
+| `--sanitize` | — | Remove XMP, IPTC and Photoshop resources, sync EXIF timestamps (`ModifyDate`, `CreateDate`, `DateTimeOriginal`), and set EXIF `Software` to the latest iOS beta version. |
 | `--remove-xmp` | — | Remove XMP without changing the EXIF `Software` field. |
 | `--software` | `<name>` | Set EXIF `Software` to a literal value or `latest-ios-beta`. |
 | `-o`, `--output` | `<path>` | Select the output JPEG, directory, or ZIP path. |
@@ -72,7 +72,7 @@ When options are combined, each image is processed in this order:
 1. Timestamp
 2. GPS coordinates
 3. Timestamp label
-4. XMP/software cleanup
+4. Metadata cleanup
 5. Output naming
 
 This ensures the label uses the updated timestamp and XMP cannot be
@@ -211,14 +211,9 @@ blocks remain intact.
 exif-editor --sanitize edited-in-photoshop.jpg
 ```
 
-`--sanitize` is equivalent to:
-
-```sh
-exif-editor \
-  --remove-xmp \
-  --software latest-ios-beta \
-  edited-in-photoshop.jpg
-```
+`--sanitize` removes XMP, IPTC and Photoshop image resources, including the
+Photoshop thumbnail and IPTC digest. It synchronizes EXIF timestamps and sets
+the Software field. GPS coordinates and the EXIF thumbnail are retained.
 
 The CLI attempts to fetch the latest iOS beta version from Apple Developer
 Releases once per command. If the request fails or cannot be parsed, the
@@ -228,7 +223,7 @@ or `literal`) are printed after processing.
 For reproducible output without a network lookup:
 
 ```sh
-exif-editor --remove-xmp --software 27.0 edited-in-photoshop.jpg
+exif-editor --sanitize --software 27.0 edited-in-photoshop.jpg
 ```
 
 ### Sanitize a list of files
@@ -278,7 +273,7 @@ exif-editor \
 - Existing output JPEGs and ZIPs are not overwritten.
 - A directory cannot be combined with other input arguments.
 - A label requires an existing EXIF timestamp.
-- XMP/software cleanup is applied to every member of file-list and directory
+- Metadata cleanup is applied to every member of file-list and directory
   groups.
 
 ## Development

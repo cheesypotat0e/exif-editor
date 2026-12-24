@@ -32,6 +32,7 @@
     "vite-plugin-singlefile": "^2.3.3"
   },
   "dependencies": {
+    "@noble/hashes": "1.8.0",
     "elheif": "0.1.0",
     "leaflet": "^1.9.4",
     "libheif-js": "1.23.5",

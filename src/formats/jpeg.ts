@@ -1,5 +1,5 @@
 import { TAGS } from "./tags";
-import type { ImageDimensions, JpegStructure } from "./types";
+import type { ByteRange, ImageDimensions, JpegStructure } from "./types";
 
 /*
  * JPEG container helpers: marker walking, XMP/Exif/ICC segment bookkeeping and
@@ -57,9 +57,12 @@ export function getXmpSegmentRanges(arrayBuffer: ArrayBuffer) {
 
 export function createJpegBlobWithoutXmp(
   arrayBuffer: ArrayBuffer,
-  cachedRanges?: Array<{ start: number; end: number }>,
+  cachedRanges?: ByteRange[],
 ) {
-  const ranges = cachedRanges ?? getXmpSegmentRanges(arrayBuffer);
+  return createJpegBlobWithoutSegments(arrayBuffer, cachedRanges ?? getXmpSegmentRanges(arrayBuffer));
+}
+
+export function createJpegBlobWithoutSegments(arrayBuffer: ArrayBuffer, ranges: ByteRange[]) {
   if (!ranges.length) {
     return new Blob([arrayBuffer], { type: "image/jpeg" });
   }
@@ -102,10 +105,20 @@ function getJpegSegmentEnd(bytes: Uint8Array, offset: number) {
   return end <= bytes.length ? end : null;
 }
 
+export const PHOTOSHOP_HEADER = new TextEncoder().encode("Photoshop 3.0\0");
+
+const LEGACY_PHOTOSHOP_HEADER = new TextEncoder().encode("Adobe_Photoshop2.5:");
+const EXTENDED_XMP_HEADER = new TextEncoder().encode("http://ns.adobe.com/xmp/extension/\0");
+
+function hasHeader(segment: Uint8Array, header: Uint8Array) {
+  return header.every((byte, i) => segment[4 + i] === byte);
+}
+
 export function scanJpegStructure(arrayBuffer: ArrayBuffer): JpegStructure {
   const bytes = new Uint8Array(arrayBuffer);
   const metadataRanges: JpegStructure["metadataRanges"] = [];
-  const xmpRanges: JpegStructure["xmpRanges"] = [];
+  const xmpRanges: ByteRange[] = [];
+  const sanitizeRanges: ByteRange[] = [];
   let offset = 2;
 
   while (offset + 4 <= bytes.length) {
@@ -117,28 +130,37 @@ export function scanJpegStructure(arrayBuffer: ArrayBuffer): JpegStructure {
     if (segmentEnd === null) {
       break;
     }
-    if (marker === TAGS.APP1_MARKER || marker === TAGS.APP2_MARKER) {
-      const segment = bytes.subarray(offset, segmentEnd);
-      const isXmp = isXmpMetadataSegment(segment);
+    const segment = bytes.subarray(offset, segmentEnd);
+    const photoshop = marker === TAGS.APP13_MARKER && hasHeader(segment, PHOTOSHOP_HEADER);
+    const isXmp = marker === TAGS.APP1_MARKER && isXmpMetadataSegment(segment);
+    if (marker === TAGS.APP1_MARKER || marker === TAGS.APP2_MARKER || photoshop) {
       metadataRanges.push({ start: offset, end: segmentEnd, isXmp });
-      if (isXmp) {
-        xmpRanges.push({ start: offset, end: segmentEnd });
-      }
+    }
+    if (isXmp) xmpRanges.push({ start: offset, end: segmentEnd });
+    // Remove whole containers, including split packets and unknown resources.
+    // Other APP13 payloads (such as Adobe_CM) are unrelated to Photoshop.
+    if (
+      photoshop || isXmp ||
+      (marker === TAGS.APP13_MARKER && hasHeader(segment, LEGACY_PHOTOSHOP_HEADER)) ||
+      (marker === TAGS.APP1_MARKER && hasHeader(segment, EXTENDED_XMP_HEADER))
+    ) {
+      sanitizeRanges.push({ start: offset, end: segmentEnd });
     }
     offset = segmentEnd;
   }
 
-  return { metadataRanges, xmpRanges };
+  return { metadataRanges, xmpRanges, sanitizeRanges };
 }
 
 export function getJpegMetadataSegments(
   buffer: ArrayBuffer,
   structure: JpegStructure,
-  options: { removeXmp?: boolean } = {},
+  omitted: ByteRange[] = [],
 ) {
   const bytes = new Uint8Array(buffer);
+  const excluded = new Set(omitted.map((range) => range.start));
   return structure.metadataRanges
-    .filter((range) => !options.removeXmp || !range.isXmp)
+    .filter((range) => !excluded.has(range.start))
     .map((range) => bytes.subarray(range.start, range.end));
 }
 

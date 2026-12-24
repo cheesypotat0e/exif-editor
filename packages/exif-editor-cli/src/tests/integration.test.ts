@@ -368,6 +368,24 @@ test("changes EXIF Software without removing XMP when requested independently", 
   assert.ok(tags.CreatorTool);
 });
 
+test("--sanitize removes IPTC and Photoshop resources while --remove-xmp keeps them", async () => {
+  const { directory, input } = await temporaryInput("photoshop-xmp.jpg");
+  await exiftool.write(input, {}, {
+    writeArgs: ["-IPTC:Keywords=private", "-Photoshop:URL=https://example.org/", "-overwrite_original"],
+  });
+  const xmpOnly = join(directory, "xmp-only.jpg");
+  const sanitized = join(directory, "sanitized.jpg");
+  await run({ inputs: [input], output: xmpOnly, removeXmp: true });
+  await run({ inputs: [input], output: sanitized, sanitize: true, software: "27.0" });
+  const args = ["-G1", "-IPTC:all", "-Photoshop:all", "-XMP:all", "-CurrentIPTCDigest", "-U"];
+  const kept = await exiftool.readRaw(xmpOnly, args) as Record<string, unknown>;
+  assert.ok(kept["IPTC:Keywords"]);
+  assert.equal(kept["Photoshop:URL"], "https://example.org/");
+  const removed = await exiftool.readRaw(sanitized, args);
+  assert.deepEqual(Object.keys(removed).filter((name) => /^(IPTC:|Photoshop:|XMP[-:]|File:CurrentIPTCDigest)/.test(name)), []);
+  assert.equal((await readFile(sanitized)).includes(Buffer.from("Photoshop 3.0\0")), false);
+});
+
 test("--sanitize removes XMP and applies a literal software override", async () => {
   const { directory, input } = await temporaryInput("photoshop-xmp.jpg");
   const output = join(directory, "sanitized-literal.jpg");

@@ -294,6 +294,7 @@ form#fields,
 .timestamp-panel,
 .dimensions-panel,
 .format-panel,
+.tag-panel,
 .device-panel {
   display: flex;
   flex-direction: column;
@@ -306,6 +307,7 @@ form#fields,
 .timestamp-summary,
 .dimensions-summary,
 .format-summary,
+.tag-summary,
 .device-summary {
   cursor: pointer;
   padding: 12px 14px;
@@ -332,10 +334,12 @@ form#fields,
 .timestamp-panel[open] .timestamp-summary,
 .dimensions-panel[open] .dimensions-summary,
 .format-panel[open] .format-summary,
+.tag-panel[open] .tag-summary,
 .device-panel[open] .device-summary {
   border-bottom: 1px solid #e5e7eb;
 }
-.format-body {
+.format-body,
+.tag-body {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -478,6 +482,102 @@ form#fields,
   font-size: 13px;
   color: #0f172a;
   word-break: break-word;
+}
+.tag-body .metadata-row {
+  /* Fits the longest tag names; stacks by itself when there is no room. */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 4px 10px;
+  align-items: center;
+}
+.tag-body .metadata-label {
+  overflow-wrap: anywhere;
+}
+.tag-values,
+.tag-control,
+.tag-parts[open] {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tag-parts summary {
+  cursor: pointer;
+  color: #334155;
+  font-size: 13px;
+}
+.tag-control select,
+.tag-control textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  padding: 8px;
+  background: white;
+  font: 13px var(--input-font-family);
+  resize: vertical;
+}
+.tag-control input[type="text"],
+.tag-control textarea.tag-hex {
+  min-width: 0;
+  font-size: 13px;
+  padding: 8px;
+}
+.tag-control textarea.tag-hex {
+  font-family: monospace;
+  word-break: break-all;
+}
+.tag-note,
+.tag-error {
+  font-size: 12px;
+  font-weight: 400;
+  color: #475569;
+}
+.tag-error {
+  color: #b91c1c;
+}
+.tag-error:empty,
+.tag-note:empty {
+  display: none;
+}
+.iptc-date-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.iptc-date-fields input[type] {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 132px;
+  padding: 9px 6px;
+  font-size: 14px;
+}
+.iptc-date-actions,
+.iptc-date-actions label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.iptc-date-actions {
+  flex-basis: 100%;
+}
+.iptc-date-actions label {
+  margin-right: auto;
+  white-space: nowrap;
+}
+.iptc-date-fields input[type].iptc-offset {
+  width: 86px;
+  flex: 0 1 auto;
+}
+.iptc-date-fields button {
+  width: 36px;
+  min-height: 36px;
+}
+.iptc-date-fields span {
+  flex-basis: 100%;
 }
 .metadata-history {
   display: flex;

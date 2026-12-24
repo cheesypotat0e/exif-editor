@@ -10,6 +10,8 @@ export type ByteRange = { start: number; end: number };
 export type JpegStructure = {
   metadataRanges: Array<ByteRange & { isXmp: boolean }>;
   xmpRanges: ByteRange[];
+  /** XMP and Photoshop segments in file order, including undecodable resources. */
+  sanitizeRanges: ByteRange[];
 };
 
 export type ImageFormatInfo = {

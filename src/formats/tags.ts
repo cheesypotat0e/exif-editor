@@ -39,6 +39,7 @@ export const TAGS = {
   APP0: 0xffe0,
   APP1_MARKER: 0xffe1,
   APP2_MARKER: 0xffe2,
+  APP13_MARKER: 0xffed,
   START_OF_SCAN: 0xffda,
   EXIF_HEADER: 0x45786966,
   LITTLE_ENDIAN: 0x4949,

@@ -242,7 +242,7 @@ export async function run(
         const sanitizeAnchor = await sanitizeMetadata(working, {
           removeXmp,
           software: software?.value,
-          syncTimestamps: options.sanitize === true,
+          sanitize: options.sanitize === true,
         });
         if (options.sanitize && sanitizeAnchor) {
           await setFileTimestamp(working, new Date(sanitizeAnchor.toMillis()));

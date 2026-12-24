@@ -160,7 +160,7 @@ function getOptionalTimestamp(tags: Tags): ExifDateTime | undefined {
 
 export async function sanitizeMetadata(
   file: string,
-  options: { removeXmp: boolean; software?: string; syncTimestamps?: boolean },
+  options: { removeXmp: boolean; software?: string; sanitize?: boolean },
 ): Promise<ExifDateTime | undefined> {
   const writeTags: WriteTags = options.software
     ? { Software: options.software }
@@ -168,7 +168,7 @@ export async function sanitizeMetadata(
 
   let anchor: ExifDateTime | undefined;
 
-  if (options.syncTimestamps) {
+  if (options.sanitize) {
     const tags = await readMetadata(file);
     anchor = getOptionalTimestamp(tags);
     if (anchor) {
@@ -201,7 +201,11 @@ export async function sanitizeMetadata(
   }
 
   await exiftool.write(file, writeTags, {
-    writeArgs: options.removeXmp ? ["-XMP:All=", "-overwrite_original"] : ["-overwrite_original"],
+    writeArgs: [
+      ...(options.removeXmp ? ["-XMP:All="] : []),
+      ...(options.sanitize ? ["-Photoshop:All=", "-IPTC:All="] : []),
+      "-overwrite_original",
+    ],
   });
 
   return anchor;
